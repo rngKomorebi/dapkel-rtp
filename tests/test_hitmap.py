@@ -2,9 +2,12 @@ import numpy as np
 import pytest
 
 from conftest import count_fields, encode_frames
+from dapkel_rtp.functions.data_quality import detect_tag
 from dapkel_rtp.functions.hitmap import (
     MODE_COUNT,
     MODE_TIMESTAMP,
+    SPAD_LAYOUT,
+    AccumulationAborted,
     accumulate_hitmap,
     color_limits,
     frames_in_file,
@@ -13,6 +16,7 @@ from dapkel_rtp.functions.hitmap import (
     mode_for_program,
     peak_occupancy,
     photon_rate,
+    stitch_quadrants,
     tail_is_replay,
     valid_frame_mask,
 )
@@ -31,11 +35,25 @@ from dapkel_rtp.functions.unpack import unpack
         (r"C:\programs\program_ORT.txt", MODE_TIMESTAMP),
         ("program_C3T.txt", MODE_TIMESTAMP),
         ("program_coincS0S1.txt", MODE_TIMESTAMP),
+        # A renamed copy of a shipped program keeps that program's mode: it
+        # used to be read off the last letter and became a timestamp program.
+        ("program_S0C_v2.txt", MODE_COUNT),
+        ("program_ORC (copy).txt", MODE_COUNT),
         ("", MODE_TIMESTAMP),
     ],
 )
 def test_mode_for_program(program, mode):
     assert mode_for_program(program) == mode
+
+
+@pytest.mark.parametrize(
+    "name", ["program_S0C_v2.txt", "program_ORT.txt", "program_coincS0S2.txt"]
+)
+def test_program_and_data_file_agree_on_the_tag(name):
+    # The live view reads the mode off the program file, Data Quality off the
+    # data file named after it; the two must not disagree.
+    tag = detect_tag(name)
+    assert mode_for_program(name) == mode_for_program(f"program_{tag}.txt")
 
 
 def test_frames_in_file_counts_whole_slots(make_bin, random_fields, dead_frame):
@@ -97,6 +115,19 @@ def test_never_reads_past_nframes(make_bin, random_fields):
     assert frames == read == 3
 
 
+def test_accumulate_stops_when_asked(make_bin, random_fields):
+    path = make_bin(random_fields(6))
+    polls = []
+
+    def should_abort():
+        polls.append(1)
+        return len(polls) > 2
+
+    with pytest.raises(AccumulationAborted):
+        accumulate_hitmap(path, 6, MODE_COUNT, chunk_frames=2, should_abort=should_abort)
+    assert len(polls) == 3  # polled before each chunk, stopped before the third
+
+
 def test_accumulate_rejects_bad_input(make_bin, random_fields):
     path = make_bin(random_fields(1))
     with pytest.raises(ValueError, match="mode"):
@@ -117,6 +148,18 @@ def test_independent_frames_finds_replay_start(make_bin, random_fields):
     assert independent_frames(path, block_frames=4) == 6
     assert tail_is_replay(path, 6, block_frames=4) is True
     assert tail_is_replay(path, 5, block_frames=4) is False
+
+
+def test_independent_frames_scans_past_a_matching_stretch(make_bin, random_fields):
+    # Block of 4. Slots 4-5 equal slots 0-1 (dark count data repeats frames by
+    # chance), but slot 6 is fresh again: the run wrote 7 frames. Stopping at
+    # the first stretch that matched would answer 4 and lose frames 4-6.
+    fields = random_fields(7)
+    fields[4:6] = fields[0:2]
+    path = make_bin(fields)
+
+    assert independent_frames(path, block_frames=4, chunk_frames=1) == 7
+    assert independent_frames(path, block_frames=4, chunk_frames=2) == 7
 
 
 def test_independent_frames_without_replay(make_bin, random_fields):
@@ -176,3 +219,49 @@ def test_color_limits():
     assert color_limits(np.zeros((2, 2))) == (0.0, 1.0)
     # Non-finite values are ignored, not propagated.
     assert color_limits(np.array([1.0, np.nan, 5.0, np.inf])) == (1.0, 5.0)
+
+
+# --- the 64x64 full-sensor map ---
+
+
+# The SPADs of a 2x2 macropixel are indexed CLOCKWISE -- S0 S1 / S3 S2 -- as
+# dapkel documents and tests (dapkel/tests/test_spad_geometry.py): S1 is S0's
+# horizontal neighbour, S3 its vertical one, S2 its diagonal one. Spelled out
+# here independently of the source.
+EXPECTED_LAYOUT = {"S0C": (0, 0), "S1C": (0, 1), "S2C": (1, 1), "S3C": (1, 0)}
+
+
+def test_spad_layout_is_clockwise():
+    assert SPAD_LAYOUT == EXPECTED_LAYOUT
+
+
+def test_stitch_puts_each_quadrant_on_its_own_cells():
+    quads = {
+        tag: (np.full((32, 32), float(i + 1)), 100 * (i + 1))
+        for i, tag in enumerate(EXPECTED_LAYOUT)
+    }
+
+    hitmap, frames = stitch_quadrants(quads)
+
+    assert hitmap.shape == frames.shape == (64, 64)
+    # Top-left macropixel, read off by position, not through SPAD_LAYOUT:
+    assert hitmap[0, 0] == 1  # S0: top left
+    assert hitmap[0, 1] == 2  # S1: top right -- horizontal neighbour
+    assert hitmap[1, 1] == 3  # S2: bottom right -- diagonal
+    assert hitmap[1, 0] == 4  # S3: bottom left -- vertical neighbour
+    assert frames[1, 1] == 300 and frames[1, 0] == 400
+    # And everywhere else, the same pattern repeats per macropixel.
+    np.testing.assert_array_equal(hitmap[1::2, 0::2], 4)
+    np.testing.assert_array_equal(hitmap[1::2, 1::2], 3)
+
+
+def test_stitch_keeps_a_quadrants_pixels_in_order():
+    s2 = np.arange(32 * 32, dtype=float).reshape(32, 32)
+    quads = {tag: (np.zeros((32, 32)), 1) for tag in EXPECTED_LAYOUT}
+    quads["S2C"] = (s2, 1)
+
+    hitmap, _ = stitch_quadrants(quads)
+
+    # S2's pixel (r, c) is sensor pixel (2r + 1, 2c + 1).
+    np.testing.assert_array_equal(hitmap[1::2, 1::2], s2)
+    assert hitmap[2 * 5 + 1, 2 * 12 + 1] == s2[5, 12]

@@ -72,3 +72,28 @@ def test_unpassable_argument_passes_everything_off_windows():
 @pytest.mark.skipif(sys.platform != "win32", reason="needs the 'mbcs' codec")
 def test_unpassable_argument_ascii_always_passes_on_windows():
     assert unpassable_argument(["17407", r"C:\data" + "\\", "data_ORT1"]) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs the 'mbcs' codec")
+def test_default_code_page_refuses_what_it_cannot_carry():
+    import ctypes
+
+    if ctypes.windll.kernel32.GetACP() != 1252:
+        pytest.skip("written for the Western (1252) ANSI code page")
+    # The default, not a stated code page: what the workers actually call.
+    cyrillic = r"C:\Users\Сергей\data" + "\\"
+    assert unpassable_argument(["data_ORT1", cyrillic]) == cyrillic
+    # 'mbcs' must refuse a best-fit substitute (Ł would arrive as L).
+    assert unpassable_argument([r"D:\Łódź"]) == r"D:\Łódź"
+    assert unpassable_argument([r"D:\Müller"]) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="System32 is Windows'")
+def test_missing_vc_runtime_looks_in_system32_by_default(monkeypatch, tmp_path):
+    system32 = tmp_path / "System32"
+    system32.mkdir()
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    assert missing_vc_runtime() == list(VC_RUNTIME_DLLS)
+    for name in VC_RUNTIME_DLLS:
+        (system32 / name).write_bytes(b"")
+    assert missing_vc_runtime() == []

@@ -53,6 +53,8 @@ where = ["src"]
     # version by the directory it is launched from (see gui/gui/_paths.py).
     "params/camera/short_exposure/bitfile/*.bit",
     "params/camera/long_exposure/bitfile/*.bit",
+    # Pixel masks that ship with the app, offered by Live View's Load mask….
+    "params/masks/*.json",
     # The rendered application icon. The SVG it is drawn from and the
     # 1024 px master rendered from that both stay in "assets", and are
     # deliberately not shipped.

@@ -3,35 +3,28 @@
 Equivalent to liveimaging.m — calls the acquisition EXE in a loop and
 displays a live grayscale image of photon counts after each acquisition.
 
-NOTE: Kelpie_v2.ex_ and Kelpie_v2_pwr_mgt.ex_ must be renamed to .exe
-      before running this script.
+LEGACY REFERENCE SCRIPT. Not used by the app, and not part of the package:
+it was moved here from dapkel_rtp/functions/tools/ because it runs Power Mgt
+the moment it is imported. Its settings predate the app (a 20 µs exposure in
+the fixed 9 µs frame, the legacy single bitstream); the Live View tab is the
+maintained version. Run it deliberately, with the camera connected.
 """
 
 import os
 import subprocess
-import sys
 
+import dapkel_rtp
+from dapkel_rtp.functions.unpack import unpack_kelpie_binary_data  # noqa: F401 - used by the commented-out preview below
+
+# The helper exes, programs and the legacy bitstream ship inside the package;
+# this script no longer sits beside them, so it finds them through it.
+PKG_DIR = os.path.dirname(os.path.abspath(dapkel_rtp.__file__))
+HELPERS_DIR = os.path.join(PKG_DIR, "functions", "helpers")
+BITFILE_DIR = os.path.join(PKG_DIR, "params", "camera")
 try:
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-except NameError:
-    # Interactive window — locate via installed package
-    import dapkel_rtp as _pkg
-
-    SCRIPT_DIR = os.path.join(
-        os.path.dirname(_pkg.__file__), "functions", "tools"
-    )
-
-# Kelpie_v2.exe / Kelpie_v2_pwr_mgt.exe live in the sibling "helpers" folder,
-# not alongside this script.
-HELPERS_DIR = os.path.join(os.path.dirname(SCRIPT_DIR), "helpers")
-
-BITFILE_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "../../params/camera"))
-
-try:
-    from dapkel_rtp.functions.unpack import unpack_kelpie_binary_data
-except ImportError:
-    if SCRIPT_DIR not in sys.path:
-        sys.path.insert(0, SCRIPT_DIR)
+except NameError:  # interactive window: no __file__
+    SCRIPT_DIR = os.getcwd()
 
 # =============================================================================
 # Parameters
@@ -71,11 +64,9 @@ chip_config = (
 )
 
 nbits = 17 * (32 * 32) - 1
-folder = os.path.join(SCRIPT_DIR, "test")
+folder = os.path.join(SCRIPT_DIR, "output", "test")
 filename = "data"
-program_file = os.path.normpath(
-    os.path.join(SCRIPT_DIR, "../../params/camera/programs", "program_ORC.txt")
-)
+program_file = os.path.join(PKG_DIR, "params", "camera", "programs", "program_ORC.txt")
 
 os.makedirs(folder, exist_ok=True)
 

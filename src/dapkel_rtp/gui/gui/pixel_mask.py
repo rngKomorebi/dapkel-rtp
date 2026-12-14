@@ -96,6 +96,24 @@ def mask_key(rows: int, cols: int) -> str:
     return f"{rows}x{cols}"
 
 
+# How the 64x64 map is laid out, written into every saved file. Versions
+# before this key existed stitched the quadrants row-major, with S2 and S3
+# swapped (see 'functions.hitmap.SPAD_LAYOUT'), so a 64x64 mask saved then
+# names, in every odd row, the neighbouring cell of the SPAD that was meant.
+MASK_LAYOUT = "clockwise"
+
+
+def _from_row_major(pixels):
+    """64x64 pixels saved under the old layout, moved to the SPADs they meant.
+
+    In an odd row the old map had S2 in the even columns and S3 in the odd
+    ones; the clockwise layout has them the other way round. So an odd row's
+    column flips to the other cell of its macropixel (c XOR 1); even rows (S0
+    and S1) were always right.
+    """
+    return [(r, c ^ 1) if r % 2 else (r, c) for r, c in pixels]
+
+
 def board_name(text: str, prefix: str) -> str | None:
     """'D0' as typed, or '0' with the prefix added; None if unusable.
 
@@ -130,13 +148,23 @@ def write_mask_file(
     pixels,
     existing: dict | None = None,
 ):
-    """Write one shape's mask, keeping the other shapes already in the file."""
+    """Write one shape's mask, keeping the other shapes already in the file.
+
+    The file is marked with the current 64x64 layout. A 64x64 mask kept from
+    a file saved before that mark existed is moved to the current layout as it
+    is kept, so marking the file cannot make an old mask look new.
+    """
     masks = dict(existing["masks"]) if existing else {}
+    old_key = mask_key(64, 64)
+    if existing and existing.get("layout") != MASK_LAYOUT and old_key in masks:
+        kept = saved_pixels(existing, 64, 64)  # converted on the way in
+        masks[old_key] = [[r, c] for r, c in sorted(kept)]
     masks[mask_key(*shape)] = [[int(r), int(c)] for r, c in sorted(pixels)]
     data = {
         "daughterboard": daughterboard,
         "motherboard": motherboard,
         "saved": datetime.now().isoformat(timespec="seconds"),
+        "layout": MASK_LAYOUT,
         "masks": masks,
     }
     text = json.dumps(data, indent=2)
@@ -152,21 +180,42 @@ def saved_pixels(data: dict, rows: int, cols: int) -> list[tuple[int, int]] | No
     """The pixels saved for a rows x cols map, or None if there are none.
 
     Raises ValueError on an entry that is not a pixel of that map, so a file
-    edited by hand cannot mask something that is not there.
+    edited by hand cannot mask something that is not there. A 64x64 mask from
+    a file without the current 'layout' mark was saved under the old
+    row-major stitching and is moved to the SPADs it meant.
     """
     entries = data["masks"].get(mask_key(rows, cols))
     if entries is None:
         return None
+    if not isinstance(entries, list):
+        raise ValueError(f"the {mask_key(rows, cols)} mask is not a list of pixels")
     pixels = []
     for entry in entries:
-        try:
-            r, c = (int(v) for v in entry)
-        except (TypeError, ValueError):
-            raise ValueError(f"{entry!r} is not a [row, col] pair") from None
+        # Exactly two whole numbers. Anything looser masks the wrong pixel
+        # without a word: int() of the characters of "12" is (1, 2), and of
+        # [1.9, 2.7] is (1, 2) as well.
+        if not (
+            isinstance(entry, (list, tuple))
+            and len(entry) == 2
+            and all(_is_index(v) for v in entry)
+        ):
+            raise ValueError(f"{entry!r} is not a [row, col] pair")
+        r, c = (int(v) for v in entry)
         if not (0 <= r < rows and 0 <= c < cols):
             raise ValueError(f"[{r}, {c}] is outside the {rows}×{cols} map")
         pixels.append((r, c))
+    if (rows, cols) == (64, 64) and data.get("layout") != MASK_LAYOUT:
+        pixels = _from_row_major(pixels)
     return pixels
+
+
+def _is_index(value) -> bool:
+    """A whole number: an int, or a float with no fraction. Not a bool."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and value.is_integer()
 
 
 class SaveMaskDialog(QDialog):

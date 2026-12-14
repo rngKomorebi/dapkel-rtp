@@ -69,7 +69,6 @@ from collections.abc import Callable
 import numpy as np
 
 from dapkel_rtp.functions.hitmap import (
-    BYTES_PER_FRAME,
     CHUNK_FRAMES,
     MODE_COUNT,
     MODE_TIMESTAMP,
@@ -78,7 +77,8 @@ from dapkel_rtp.functions.hitmap import (
     mode_for_program,
     valid_frame_mask,
 )
-from dapkel_rtp.functions.unpack import unpack
+from dapkel_rtp.functions.programs import find_tag
+from dapkel_rtp.functions.unpack import BYTES_PER_FRAME, unpack
 
 __all__ = [
     # readout mode of a file (MODE_COUNT/MODE_TIMESTAMP re-exported from
@@ -112,40 +112,6 @@ VALID_MIN = 0.0
 # histogram is grown past this if a future decode ever exceeds it, so nothing
 # is silently clipped into the last bin.
 CODE_MAX = 8184
-
-# Program tags this GUI can write, longest first so 'ORS0S1' is preferred over
-# any shorter tag that happens to be a substring of it.
-_KNOWN_TAGS = (
-    "ORS0S1",
-    "ORS0S2",
-    "ORS0S3",
-    "coincS0S1",
-    "coincS0S2",
-    "coincS0S3",
-    "ORC",
-    "ORT",
-    "S0C",
-    "S1C",
-    "S2C",
-    "S3C",
-    "S0T",
-    "S1T",
-    "S2T",
-    "S3T",
-    "C2T",
-    "C3T",
-    "C4T",
-)
-
-# A tag must stand on its own: preceded by the start of the name or a
-# non-letter (the '_' the acquisition tabs insert), and followed by the end,
-# a digit (the acquisition index, e.g. 'data_ORT12.bin') or a non-letter.
-_TAG_RE = re.compile(
-    "(?<![A-Za-z])("
-    + "|".join(sorted(_KNOWN_TAGS, key=len, reverse=True))
-    + ")(?![A-Za-z])",
-    re.IGNORECASE,
-)
 
 # --- Verdict thresholds ----------------------------------------------------
 # Heuristics, not physics: they only decide which of three words is printed
@@ -202,14 +168,7 @@ def detect_tag(path: str) -> str | None:
         The tag as spelled in the program file (e.g. ``'ORT'``), or None when
         the name carries no recognisable tag.
     """
-    match = _TAG_RE.search(os.path.basename(path or ""))
-    if match is None:
-        return None
-    found = match.group(1).upper()
-    for tag in _KNOWN_TAGS:
-        if tag.upper() == found:
-            return tag
-    return found
+    return find_tag(path)
 
 
 def mode_for_bin(path: str) -> tuple[str | None, str | None]:
@@ -596,7 +555,9 @@ def check_file(
     filepath : str
         Path to the '.bin' file to check.
     nframes : int | None, optional
-        Frames to examine. None (default) examines the whole file.
+        Frames to examine. None (default) examines the frames before the
+        readout's replay begins, measured with 'hitmap.independent_frames' --
+        not every slot the file holds, which would count frames twice.
     pixel : tuple[int, int] | None, optional
         Pixel to histogram, or None (default) to pool all of them.
     mode : str | None, optional

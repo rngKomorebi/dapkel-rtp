@@ -8,11 +8,15 @@ from dapkel_rtp.functions.data_quality import (
     VERDICT_FAIL,
     VERDICT_NA,
     VERDICT_PASS,
+    VERDICT_SUSPECT,
     check_file,
     collect_time_codes,
     detect_tag,
+    format_report,
+    histogram_for_display,
     mode_for_bin,
     scan_bin_files,
+    summarize,
 )
 
 
@@ -145,3 +149,105 @@ def test_encoder_roundtrip_guard():
     raw = encode_frames(fields)
     assert raw[:4] == bytes([0x0F, 0xFF, 0xC0, 0x00])
     assert raw[4:] == bytes(len(raw) - 4)
+
+
+# --- the verdict, from histograms built by hand ---
+
+
+def result_from_hist(counts: dict, frames=1000):
+    """A 'collect_time_codes' result holding exactly these per-code counts."""
+    hist = np.zeros(8185, dtype=np.int64)
+    for code, n in counts.items():
+        hist[code] = n
+    return {
+        "hist": hist,
+        "pixel_valid": np.ones((32, 32), dtype=np.int64),
+        "frames_read": frames,
+        "frames_with_data": frames,
+        "frames_in_file": frames,
+        "pixel": None,
+        "filepath": "run_ORT1.bin",
+        "aborted": False,
+    }
+
+
+def test_quantiles_are_exact_on_a_per_code_histogram():
+    # 1 code at 10, 98 at 20, 1 at 30: the 1st percentile is the 1st of 100
+    # codes, 10; the 99th is the 99th, still 20.
+    s = summarize(result_from_hist({10: 1, 20: 98, 30: 1}), MODE_TIMESTAMP)
+    assert (s["p1"], s["median"], s["p99"]) == (10, 20, 20)
+    assert s["n_codes"] == 100
+    assert s["mean"] == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize(
+    "unique, verdict",
+    [(3, VERDICT_FAIL), (4, VERDICT_FAIL), (5, VERDICT_SUSPECT), (15, VERDICT_SUSPECT)],
+)
+def test_few_distinct_codes(unique, verdict):
+    # Equal shares, so only the number of distinct codes decides.
+    codes = {200 + 100 * i: 100 for i in range(unique)}
+    assert summarize(result_from_hist(codes), MODE_TIMESTAMP)["verdict"] == verdict
+
+
+def test_one_dominant_code_is_suspect():
+    codes = {100 + 10 * i: 10 for i in range(40)}  # 40 codes, 400 counts
+    codes[500] = 600  # 60 % of 1000
+    s = summarize(result_from_hist(codes), MODE_TIMESTAMP)
+    assert s["verdict"] == VERDICT_SUSPECT
+    assert "60.0%" in s["reason"]
+
+
+def test_narrow_spread_is_suspect():
+    codes = {1000 + i: 50 for i in range(40)}  # 40 codes, all within 40
+    s = summarize(result_from_hist(codes), MODE_TIMESTAMP)
+    assert s["verdict"] == VERDICT_SUSPECT
+    assert s["spread"] < 128
+
+
+def test_too_few_codes_gets_no_verdict():
+    codes = {100 + 50 * i: 1 for i in range(50)}  # 50 codes, under 100
+    s = summarize(result_from_hist(codes), MODE_TIMESTAMP)
+    assert s["verdict"] == VERDICT_NA
+    assert "too few" in s["reason"]
+
+
+def test_frames_with_data_but_no_timestamp_fails(make_bin):
+    # Even rows hold coarse 1 / fine 8 -- code 0, not a valid one -- and odd
+    # rows are empty. By rows, because a word carries two neighbouring pixels
+    # of one row: filling alternate columns would make every word the same,
+    # which is a dead frame. So the frames vary and carry data, but no pixel
+    # recorded a timestamp.
+    fields = np.zeros((3, 32, 32), dtype=np.uint32)
+    fields[:, ::2, :] = (1 << 4) | 8
+    path = make_bin(fields, name="run_ORT1.bin")
+
+    summary = check_file(path)
+
+    assert summary["frames_with_data"] == 3
+    assert summary["n_codes"] == 0
+    assert summary["verdict"] == VERDICT_FAIL
+
+
+def test_histogram_for_display_keeps_every_count():
+    hist = np.zeros(100, dtype=np.int64)
+    hist[5] = 3
+    hist[12] = 4
+    edges, values = histogram_for_display(hist, bins=4)
+    # Codes 5..12 span 8; four columns two codes wide, starting at 5.
+    np.testing.assert_array_equal(edges, [5, 7, 9, 11, 13])
+    np.testing.assert_array_equal(values, [3, 0, 0, 4])
+    assert values.sum() == hist.sum()
+
+    edges, values = histogram_for_display(np.zeros(10, dtype=np.int64))
+    assert edges.size == values.size == 0
+
+
+def test_format_report_states_the_verdict(make_bin, random_fields):
+    path = make_bin(random_fields(4), name="run_ORT1.bin")
+    text = format_report(check_file(path))
+    lines = text.splitlines()
+    assert len(lines) == 6
+    assert lines[0].startswith("file     run_ORT1.bin")
+    assert "tag ORT" in lines[0]
+    assert lines[-1].startswith("verdict  PASS")

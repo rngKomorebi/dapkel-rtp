@@ -29,6 +29,8 @@ a = Analysis(
         ('dapkel_rtp/functions/helpers/okFrontPanel.dll', 'dapkel_rtp/functions/helpers'),
         ('dapkel_rtp/functions/helpers/okimpl_fpoip.dll', 'dapkel_rtp/functions/helpers'),
         ('dapkel_rtp/params/camera/programs', 'dapkel_rtp/params/camera/programs'),
+        # Pixel masks that ship with the app (Live View ▸ Load mask…).
+        ('dapkel_rtp/params/masks/*.json', 'dapkel_rtp/params/masks'),
         # Legacy single-bitfile folder, still the fallback when a firmware
         # version has no bitstream of its own placed yet.
         ('dapkel_rtp/params/camera/bitfile', 'dapkel_rtp/params/camera/bitfile'),

@@ -7,13 +7,14 @@ Kelpie_v2.exe.
 """
 
 import pytest
+from PyQt5 import QtWidgets
 
-QtWidgets = pytest.importorskip("PyQt5.QtWidgets")
 
-
-@pytest.fixture(scope="module")
-def app():
-    return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+@pytest.fixture
+def app(qapp):
+    # PyQt5 is a hard dependency: imported, not importorskip'ed, so a broken
+    # Qt install fails the run instead of turning these tests into skips.
+    return qapp
 
 
 def test_main_window_builds(app):

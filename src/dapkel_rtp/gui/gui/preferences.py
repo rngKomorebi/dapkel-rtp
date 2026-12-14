@@ -237,7 +237,7 @@ class PreferencesDialog(QtWidgets.QDialog):
             "Back to Deep Space and the shipped font sizes,\n"
             "throwing away every change made here."
         )
-        reset.clicked.connect(self._manager.reset)
+        reset.clicked.connect(self._reset)
         buttons.addWidget(reset)
         buttons.addStretch(1)
         close = QtWidgets.QPushButton("Close", self)
@@ -375,8 +375,32 @@ class PreferencesDialog(QtWidgets.QDialog):
     # ------------------------------------------------------------------
 
     def _preset_chosen(self, index: int):
-        if not self._loading:
-            self._manager.set_preset(self.preset_combo.itemData(index))
+        if self._loading:
+            return
+        key = self.preset_combo.itemData(index)
+        if key == self._manager.preset_key and self._manager.overrides():
+            # Picking the preset already in use is how its tooltip says to
+            # drop the colour changes -- but it is also an easy slip, so ask.
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                "Preferences",
+                "Go back to the preset's own colours, dropping the colours "
+                "changed here?",
+            )
+            if answer != QtWidgets.QMessageBox.Yes:
+                return
+        self._manager.set_preset(key)
+
+    def _reset(self):
+        """Back to the defaults, after asking: nothing restores them."""
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Preferences",
+            "Reset the theme, every colour changed here and both font sizes to "
+            "the shipped defaults?",
+        )
+        if answer == QtWidgets.QMessageBox.Yes:
+            self._manager.reset()
 
     def _override(self, field: str, value):
         if not self._loading:

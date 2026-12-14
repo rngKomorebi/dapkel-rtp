@@ -1,10 +1,17 @@
-"""Background QThread workers for acquisition."""
+"""Background QThread workers for acquisition.
+
+Every worker that starts one of the vendor exes starts it through
+'_ExeWorker._run_exe', which keeps hold of the child process. That is what
+lets the window be closed in the middle of a run without leaving the exe
+running on its own: 'kill' ends the child, then the worker winds down and
+reports, instead of the thread being terminated underneath an exe that keeps
+the camera busy.
+"""
 
 import os
 import subprocess
 import time
 
-import numpy as np
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from dapkel_rtp.functions.system_check import (
@@ -14,7 +21,7 @@ from dapkel_rtp.functions.system_check import (
 from dapkel_rtp.functions.timing import CLK_PERIOD
 
 # ---------------------------------------------------------------------------
-# Power management worker  (replicates lines 1-72 of liveimaging.py)
+# Power management (replicates lines 1-72 of scripts/legacy/liveimaging.py)
 # ---------------------------------------------------------------------------
 
 NBITS = 17 * (32 * 32) - 1  # 17407
@@ -23,10 +30,13 @@ CLK_SHIFT = 2400
 # Kelpie_v2.exe / Kelpie_v2_pwr_mgt.exe are console-subsystem executables.
 # When this app itself has no console -- the case for the --noconsole
 # PyInstaller build -- Windows would otherwise flash open a brand new
-# console window for each one. Passed to every subprocess.run() call below.
+# console window for each one. Passed to every child process started below.
 # getattr: the flag exists only on Windows, and this module must still import
 # elsewhere (the GUI tests build the window on Linux too).
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# How often a running exe is checked for a kill request, in seconds.
+_POLL_S = 0.1
 
 
 def _refuse_args(cmd: list[str]) -> str | None:
@@ -60,6 +70,18 @@ def _failure(what: str, returncode: int) -> tuple[str, bool]:
     return f"{what} failed (exit code {returncode})", False
 
 
+def _pwr_mgt_command(exe_dir: str, program_file: str) -> list[str]:
+    return [
+        os.path.join(exe_dir, "Kelpie_v2_pwr_mgt.exe"),
+        str(NBITS),
+        program_file,
+        program_file,
+        program_file,
+        program_file,
+        str(CLK_SHIFT),
+    ]
+
+
 # The live view keeps running until the user stops it. A pass can fail for
 # reasons that are over by the next one -- the exe exiting non-zero, a 0-byte
 # or short .bin (observed after an interrupted run), a decode error -- so a
@@ -75,10 +97,10 @@ def _truncate_bin(filepath: str) -> None:
     The '.bin' is at least as long as the readout's 16 MiB block, so a pass
     that writes fewer frames than the one before it would otherwise leave the
     previous acquisition's frames sitting in the tail, where they would be
-    accumulated as if they were current -- the beam having moved in between, that shows up as blobs
-    jumping around or doubling. Starting from an empty file makes anything
-    this pass did not write either absent or zero, both of which the hitmap
-    reduction detects and drops.
+    accumulated as if they were current -- the beam having moved in between,
+    that shows up as blobs jumping around or doubling. Starting from an empty
+    file makes anything this pass did not write either absent or zero, both of
+    which the hitmap reduction detects and drops.
     """
     try:
         with open(filepath, "wb"):
@@ -87,44 +109,61 @@ def _truncate_bin(filepath: str) -> None:
         pass  # the exe creates the file itself; nothing to clear
 
 
-def _run_pwr_mgt_sync(exe_dir: str, program_file: str, cwd: str) -> tuple:
-    """Synchronous, non-signalling variant of PowerMgtWorker.run() for use
-    inside another worker's loop. Returns (success, message, fatal), fatal
-    meaning a retry cannot succeed."""
-    exe_path = os.path.join(exe_dir, "Kelpie_v2_pwr_mgt.exe")
-    if not os.path.isfile(exe_path):
-        return False, f"Kelpie_v2_pwr_mgt.exe not found at: {exe_path}", True
+class _ExeWorker(QThread):
+    """A worker that runs vendor exes and can be stopped, gently or not.
 
-    cmd = [
-        exe_path,
-        str(NBITS),
-        program_file,
-        program_file,
-        program_file,
-        program_file,
-        str(CLK_SHIFT),
-    ]
-    refused = _refuse_args(cmd)
-    if refused is not None:
-        return False, refused, True
-    try:
-        result = subprocess.run(
+    'abort' asks the worker to stop at its next opportunity, letting an exe
+    that is already running finish, so the file it is writing is complete.
+    'kill' also ends the running exe at once -- for when the window is being
+    closed and waiting for a long acquisition is not an option.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._abort = False
+        self._kill = False
+        # Set just before the final 'finished' is emitted. The tabs read this
+        # rather than isRunning(): when their finished handler runs, the thread
+        # may not quite have returned yet, and must not count as busy.
+        self.done = False
+
+    def abort(self):
+        self._abort = True
+
+    def kill(self):
+        """Abort, and end the exe now rather than when it is done."""
+        self._abort = True
+        self._kill = True
+
+    def _run_exe(
+        self, cmd: list[str], cwd: str, *, merge_stderr: bool = False
+    ) -> tuple[int, str, str, bool]:
+        """Run *cmd* to completion, unless 'kill' is called meanwhile.
+
+        Returns ``(returncode, stdout, stderr, killed)``. Raises OSError when
+        the exe cannot be started at all.
+        """
+        proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
             cwd=cwd,
             creationflags=_NO_WINDOW,
+            text=True,
+            errors="replace",
         )
-    except OSError as exc:
-        return False, str(exc), False
+        while True:
+            try:
+                out, err = proc.communicate(timeout=_POLL_S)
+                return proc.returncode, out or "", err or "", False
+            except subprocess.TimeoutExpired:
+                if self._kill:
+                    proc.kill()
+                    out, err = proc.communicate()
+                    return proc.returncode, out or "", err or "", True
 
-    if result.returncode != 0:
-        msg, fatal = _failure("Power management", result.returncode)
-        return False, msg, fatal
-    return True, "ok", False
 
-
-class PowerMgtWorker(QThread):
+class PowerMgtWorker(_ExeWorker):
     """Runs Kelpie_v2_pwr_mgt.exe once to initialise the FPGA."""
 
     log = pyqtSignal(str)
@@ -137,53 +176,43 @@ class PowerMgtWorker(QThread):
         self._bitfile_dir = bitfile_dir
 
     def run(self):
-        exe_path = os.path.join(self._exe_dir, "Kelpie_v2_pwr_mgt.exe")
-        if not os.path.isfile(exe_path):
-            self.finished.emit(
-                False, f"Kelpie_v2_pwr_mgt.exe not found at: {exe_path}"
-            )
-            return
+        try:
+            ok, msg = self._program()
+        except Exception as exc:  # noqa: BLE001 - always report back
+            ok, msg = False, f"Power management stopped on an internal error: {exc!r}"
+        self.done = True
+        self.finished.emit(ok, msg)
 
-        cmd = [
-            exe_path,
-            str(NBITS),
-            self._program_file,
-            self._program_file,
-            self._program_file,
-            self._program_file,
-            str(CLK_SHIFT),
-        ]
+    def _program(self) -> tuple[bool, str]:
+        cmd = _pwr_mgt_command(self._exe_dir, self._program_file)
+        if not os.path.isfile(cmd[0]):
+            return False, f"Kelpie_v2_pwr_mgt.exe not found at: {cmd[0]}"
         refused = _refuse_args(cmd)
         if refused is not None:
-            self.finished.emit(False, refused)
-            return
-        self.log.emit(f"Running: {os.path.basename(exe_path)}")
+            return False, refused
+        self.log.emit(f"Running: {os.path.basename(cmd[0])}")
         self.log.emit(
             f"  nbits={NBITS}, clk_shift={CLK_SHIFT}"
             f", program={os.path.basename(self._program_file)}"
         )
 
         try:
-            result = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                cwd=self._bitfile_dir,  # exe resolves ./bitfile/Kelpie_top.bit from here
-                creationflags=_NO_WINDOW,
+            # The exe resolves ./bitfile/Kelpie_top.bit from its cwd.
+            returncode, output, _, killed = self._run_exe(
+                cmd, self._bitfile_dir, merge_stderr=True
             )
         except OSError as exc:
-            self.finished.emit(False, str(exc))
-            return
+            return False, str(exc)
 
-        output = result.stdout.decode(errors="replace").strip()
+        output = output.strip()
         if output:
             self.log.emit(f"  {output.replace(chr(10), chr(10) + '  ')}")
-        if result.returncode != 0:
-            msg, _ = _failure("Power management", result.returncode)
-            self.finished.emit(False, msg)
-            return
-
-        self.finished.emit(True, "Power management initialisation complete.")
+        if killed:
+            return False, "Power management stopped before it finished."
+        if returncode != 0:
+            msg, _ = _failure("Power management", returncode)
+            return False, msg
+        return True, "Power management initialisation complete."
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +220,7 @@ class PowerMgtWorker(QThread):
 # ---------------------------------------------------------------------------
 
 
-class AcquisitionWorker(QThread):
+class AcquisitionWorker(_ExeWorker):
     """Runs Kelpie_v2.exe nacq times in a background thread.
 
     Also writes the run's ``metadata.json`` beside the data, when the caller
@@ -203,6 +232,9 @@ class AcquisitionWorker(QThread):
     so a long run is documented from the start and a record exists even if the
     app is killed; and once at the end with the outcome. Both writes reuse the
     same ``run_id``, so the second replaces the first rather than adding to it.
+
+    'finished' is emitted on every path out of 'run', an unexpected exception
+    included, so the tab never sits in its running state with nothing coming.
     """
 
     log = pyqtSignal(str)
@@ -212,47 +244,59 @@ class AcquisitionWorker(QThread):
     def __init__(self, params: dict):
         super().__init__()
         self.params = params
-        self._abort = False
         self._run_id: str | None = None
         self._readout: dict | None = None
         self._bytes_per_file: int | None = None
-
-    def abort(self):
-        self._abort = True
+        # The run so far, for the record written on whichever path ends it.
+        self._settings: dict | None = None
+        self._started = 0.0
+        self._elapsed: list[float] = []
+        self._written = 0
 
     def run(self):
+        try:
+            ok, msg = self._acquire()
+        except Exception as exc:  # noqa: BLE001 - always report back
+            self._record("failed")
+            ok, msg = False, f"Acquisition stopped on an internal error: {exc!r}"
+        self.done = True
+        self.finished.emit(ok, msg)
+
+    def _record(self, status: str):
+        if self._settings is not None:
+            self._write_metadata(
+                self._settings,
+                status,
+                self._started,
+                None if status == "running" else time.time(),
+                self._elapsed,
+                self._written,
+            )
+
+    def _acquire(self) -> tuple[bool, str]:
         p = self.params
         exe_path = os.path.join(p["exe_dir"], "Kelpie_v2.exe")
 
         if not os.path.isfile(exe_path):
-            self.finished.emit(
-                False, f"Kelpie_v2.exe not found at: {exe_path}"
-            )
-            return
+            return False, f"Kelpie_v2.exe not found at: {exe_path}"
 
         try:
             os.makedirs(p["folder"], exist_ok=True)
         except OSError as exc:
-            self.finished.emit(False, f"Cannot create output folder: {exc}")
-            return
+            return False, f"Cannot create output folder: {exc}"
 
         # The exe does string concatenation so it needs a trailing separator
         folder_exe = p["folder"].rstrip(os.sep) + os.sep
 
         nacq = p["nacq"]
         start_index = p.get("start_index", 1)
-        settings = self._metadata_settings(exe_path)
-        started = time.time()
-        elapsed: list[float] = []
-        written = 0
+        self._settings = self._metadata_settings(exe_path)
+        self._started = time.time()
 
         for i in range(nacq):
             if self._abort:
-                self._write_metadata(
-                    settings, "aborted", started, time.time(), elapsed, written
-                )
-                self.finished.emit(False, "Aborted by user")
-                return
+                self._record("aborted")
+                return False, "Aborted by user"
 
             filename_i = f"{p['filename']}_{p['program_tag']}{start_index + i}"
             cmd = [
@@ -265,56 +309,51 @@ class AcquisitionWorker(QThread):
             ]
             refused = _refuse_args(cmd)
             if refused is not None:
-                self._write_metadata(
-                    settings, "failed", started, time.time(), elapsed, written
-                )
-                self.finished.emit(False, refused)
-                return
+                self._record("failed")
+                return False, refused
             self.log.emit(f"[{i + 1}/{nacq}] Running: {filename_i}")
 
             t0 = time.perf_counter()
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                cwd=p["exe_dir"],
-                creationflags=_NO_WINDOW,
-            )
+            try:
+                returncode, out, err, killed = self._run_exe(cmd, p["exe_dir"])
+            except OSError as exc:
+                # The exe could not be started at all: blocked by antivirus,
+                # access denied, removed since the check above.
+                self._record("failed")
+                return False, f"Could not start Kelpie_v2.exe: {exc}"
             took = time.perf_counter() - t0
 
-            if result.stdout.strip():
-                self.log.emit(f"  stdout: {result.stdout.strip()}")
-            if result.returncode != 0:
-                if result.stderr.strip():
-                    self.log.emit(f"  stderr: {result.stderr.strip()}")
-                self._write_metadata(
-                    settings, "failed", started, time.time(), elapsed, written
-                )
-                msg, _ = _failure(f"Acquisition {i + 1}", result.returncode)
-                self.finished.emit(False, msg)
-                return
+            if out.strip():
+                self.log.emit(f"  stdout: {out.strip()}")
+            if killed:
+                # The file this exe was writing is incomplete, so it is not
+                # counted as written.
+                self._record("aborted")
+                return False, f"Stopped during acquisition {i + 1}"
+            if returncode != 0:
+                if err.strip():
+                    self.log.emit(f"  stderr: {err.strip()}")
+                self._record("failed")
+                msg, _ = _failure(f"Acquisition {i + 1}", returncode)
+                return False, msg
 
-            elapsed.append(took)
-            written += 1
+            self._elapsed.append(took)
+            self._written += 1
             filepath = os.path.join(p["folder"], filename_i + ".bin")
-            if written == 1:
+            if self._written == 1:
                 # Measure the readout shape once per run: one byte pass over
                 # one file confirms that everything past 'nframes' really is a
                 # replay of earlier frames, so a firmware change shows up
                 # instead of being assumed away.
                 self._probe_first_file(filepath, p["nframes"])
-                self._write_metadata(
-                    settings, "running", started, None, elapsed, written
-                )
+                self._record("running")
 
             pct = int((i + 1) / nacq * 100)
             self.progress.emit(pct)
             self.log.emit(f"  Done ({pct}%)")
 
-        self._write_metadata(
-            settings, "completed", started, time.time(), elapsed, written
-        )
-        self.finished.emit(True, f"All {nacq} acquisitions complete.")
+        self._record("completed")
+        return True, f"All {nacq} acquisitions complete."
 
     # ------------------------------------------------------------------
     # Metadata
@@ -402,11 +441,16 @@ class AcquisitionWorker(QThread):
             self.log.emit(f"  ! metadata not written: {exc}")
             return
         if status != "running":
+            camera = record["wallclock_time_s"]
             self.log.emit(
                 f"  Metadata: {os.path.basename(path)} "
                 f"({status}, {written} file(s), "
                 f"{record['total_frames']:,} frames, "
-                f"{record['wallclock_time_s']:.3f} s camera time)"
+                + (
+                    f"{camera:.3f} s camera time)"
+                    if camera is not None
+                    else "camera time unknown)"
+                )
             )
 
 
@@ -415,7 +459,7 @@ class AcquisitionWorker(QThread):
 # ---------------------------------------------------------------------------
 
 
-class LiveViewWorker(QThread):
+class LiveViewWorker(_ExeWorker):
     """Continuously runs Kelpie_v2.exe and previews a hitmap of each
     acquisition.
 
@@ -440,8 +484,11 @@ class LiveViewWorker(QThread):
       (S0C/S1C/S2C/S3C), reprogramming the FPGA before each quadrant's
       acquisition (required because a quadrant is only exposed on the
       DDR3 bus while its program is loaded) and stitching the four
-      accumulated 32x32 hitmaps into one 64x64 map using the same
-      interleave pattern as the DCR Hitmap tab's 64x64 assembly.
+      accumulated 32x32 hitmaps into one 64x64 map with
+      'hitmap.stitch_quadrants', which follows the clockwise SPAD layout.
+
+    Stop ('abort') lets the exe already running finish, then stops before the
+    next one; a decode in progress stops at its next chunk.
     """
 
     # dict payload: {"hitmap": (32,32)/(64,64) accumulated counts or
@@ -454,20 +501,9 @@ class LiveViewWorker(QThread):
     error = pyqtSignal(str)
     finished = pyqtSignal()
 
-    _SPAD_LAYOUT = {
-        "S0C": (0, 0),
-        "S1C": (0, 1),
-        "S2C": (1, 0),
-        "S3C": (1, 1),
-    }
-
     def __init__(self, params: dict):
         super().__init__()
         self.params = params
-        self._abort = False
-
-    def abort(self):
-        self._abort = True
 
     def run(self):
         # Whatever happens, 'finished' has to be emitted: if this thread died
@@ -479,6 +515,7 @@ class LiveViewWorker(QThread):
         except BaseException as exc:  # noqa: BLE001 - last-resort reporter
             self.error.emit(f"Live view stopped on an internal error: {exc!r}")
         finally:
+            self.done = True
             self.finished.emit()
 
     def _run(self):
@@ -505,20 +542,62 @@ class LiveViewWorker(QThread):
         while not self._abort and time.monotonic() < deadline:
             time.sleep(0.05)
 
+    def _stopping(self) -> bool:
+        return self._abort
+
+    def _acquire_into(
+        self, exe_path: str, filename: str, nframes: int, exposure_ticks: int
+    ) -> tuple[str, str | None, bool]:
+        """Run one acquisition into ``<folder>/<filename>.bin``.
+
+        Returns ``(filepath, problem, fatal)``: *problem* is None on success,
+        otherwise what to report; *fatal* means retrying cannot help.
+        """
+        p = self.params
+        # The exe does string concatenation so it needs a trailing separator
+        folder_exe = p["folder"].rstrip(os.sep) + os.sep
+        filepath = os.path.join(p["folder"], filename + ".bin")
+        _truncate_bin(filepath)
+        cmd = [
+            exe_path,
+            str(p["chip_config"]),
+            str(exposure_ticks),
+            str(nframes),
+            folder_exe,
+            filename,
+        ]
+        refused = _refuse_args(cmd)
+        if refused is not None:
+            return filepath, refused, True
+        try:
+            returncode, _, err, killed = self._run_exe(cmd, p["exe_dir"])
+        except OSError as exc:
+            return filepath, f"Could not start the exe ({exc})", False
+        if killed:
+            return filepath, "stopped", True
+        if returncode != 0:
+            msg, fatal = _failure("Acquisition", returncode)
+            if fatal:
+                return filepath, msg, True
+            return (
+                filepath,
+                f"acquisition failed (exit code {returncode}): {err.strip()}",
+                False,
+            )
+        return filepath, None, False
+
     # ------------------------------------------------------------------
     # Single-channel (32x32) loop
     # ------------------------------------------------------------------
 
     def _run_32(self, exe_path: str):
         from dapkel_rtp.functions.hitmap import (
+            AccumulationAborted,
             accumulate_hitmap,
             live_time_per_frame,
         )
 
         p = self.params
-        # The exe does string concatenation so it needs a trailing separator
-        folder_exe = p["folder"].rstrip(os.sep) + os.sep
-        filepath = os.path.join(p["folder"], p["filename"] + ".bin")
         mode = p["hitmap_mode"]
         retries = 0
 
@@ -531,46 +610,19 @@ class LiveViewWorker(QThread):
             nframes = int(p["nframes"])
             exposure_ticks = int(p["exposure_time"])
 
-            _truncate_bin(filepath)
-            cmd = [
-                exe_path,
-                str(p["chip_config"]),
-                str(exposure_ticks),
-                str(nframes),
-                folder_exe,
-                p["filename"],
-            ]
-            refused = _refuse_args(cmd)
-            if refused is not None:
-                self.error.emit(refused)
-                return
-            try:
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    cwd=p["exe_dir"],
-                    creationflags=_NO_WINDOW,
-                )
-            except OSError as exc:
-                retries += 1
-                self.error.emit(f"Could not start the exe ({exc}); retry {retries}")
-                self._retry_pause()
-                continue
+            filepath, problem, fatal = self._acquire_into(
+                exe_path, p["filename"], nframes, exposure_ticks
+            )
             if self._abort:
                 break
-            if result.returncode != 0:
-                msg, fatal = _failure("Acquisition", result.returncode)
+            if problem is not None:
                 if fatal:
-                    self.error.emit(msg)
+                    self.error.emit(problem)
                     return
                 # Retry instead of ending the preview -- the next acquisition
                 # usually succeeds, and the user decides when to stop.
                 retries += 1
-                self.error.emit(
-                    f"Acquisition failed (exit code {result.returncode}), "
-                    f"retrying [{retries}]: {result.stderr.strip()}"
-                )
+                self.error.emit(f"{problem}; retrying [{retries}]")
                 self._retry_pause()
                 continue
 
@@ -579,8 +631,10 @@ class LiveViewWorker(QThread):
             # preview match the offline hitmap analysis.
             try:
                 hitmap, frames, frames_read = accumulate_hitmap(
-                    filepath, nframes, mode
+                    filepath, nframes, mode, should_abort=self._stopping
                 )
+            except AccumulationAborted:
+                break
             except Exception as exc:  # noqa: BLE001 - a bad pass must not stop us
                 # An empty or short .bin means that one acquisition produced
                 # nothing usable; report it and take the next one. Anything
@@ -614,16 +668,39 @@ class LiveViewWorker(QThread):
     # Full-array (64x64) quadrant-cycling loop
     # ------------------------------------------------------------------
 
+    def _program_quadrant(self, program_file: str) -> tuple[bool, str, bool]:
+        """Run Power Mgt for one quadrant. Returns (ok, message, fatal)."""
+        p = self.params
+        cmd = _pwr_mgt_command(p["exe_dir"], program_file)
+        if not os.path.isfile(cmd[0]):
+            return False, f"Kelpie_v2_pwr_mgt.exe not found at: {cmd[0]}", True
+        refused = _refuse_args(cmd)
+        if refused is not None:
+            return False, refused, True
+        try:
+            returncode, _, _, killed = self._run_exe(
+                cmd, p["pwr_cwd"], merge_stderr=True
+            )
+        except OSError as exc:
+            return False, str(exc), False
+        if killed:
+            return False, "stopped", True
+        if returncode != 0:
+            msg, fatal = _failure("Power management", returncode)
+            return False, msg, fatal
+        return True, "ok", False
+
     def _run_64(self, exe_path: str):
         from dapkel_rtp.functions.hitmap import (
+            SPAD_LAYOUT,
+            AccumulationAborted,
             accumulate_hitmap,
             live_time_per_frame,
+            stitch_quadrants,
         )
 
         p = self.params
-        folder_exe = p["folder"].rstrip(os.sep) + os.sep
         quadrant_programs = p["quadrant_programs"]  # tag -> program file path
-        pwr_cwd = p["pwr_cwd"]
         mode = p["hitmap_mode"]
         retries = 0
 
@@ -632,22 +709,21 @@ class LiveViewWorker(QThread):
             # each quadrant is a separate acquisition, so each is normalised by
             # the frames *it* delivered rather than rescaled onto a common
             # basis. Nothing is scaled to match anything else.
-            quad_maps: dict[str, tuple[np.ndarray, int]] = {}
+            quad_maps: dict = {}
             # Snapshot once per composite frame, so all four quadrants share
             # one acquisition setting even if the GUI is edited mid-cycle.
             nframes = int(p["nframes"])
             exposure_ticks = int(p["exposure_time"])
             frames_read_min = nframes
-            for i, (tag, (dr, dc)) in enumerate(self._SPAD_LAYOUT.items()):
+            for i, tag in enumerate(SPAD_LAYOUT):
                 if self._abort:
                     return
 
                 self.stage.emit(f"Programming {tag} ({i + 1}/4)…")
-                ok, msg, fatal = _run_pwr_mgt_sync(
-                    p["exe_dir"], quadrant_programs[tag], pwr_cwd
-                )
+                ok, msg, fatal = self._program_quadrant(quadrant_programs[tag])
                 if not ok and fatal:
-                    self.error.emit(f"{tag} programming failed: {msg}")
+                    if msg != "stopped":
+                        self.error.emit(f"{tag} programming failed: {msg}")
                     return
                 if not ok:
                     retries += 1
@@ -660,54 +736,25 @@ class LiveViewWorker(QThread):
                     return
 
                 self.stage.emit(f"Acquiring {tag} ({i + 1}/4)…")
-                filename = f"live_{tag}"
-                filepath = os.path.join(p["folder"], filename + ".bin")
-                _truncate_bin(filepath)
-                cmd = [
-                    exe_path,
-                    str(p["chip_config"]),
-                    str(exposure_ticks),
-                    str(nframes),
-                    folder_exe,
-                    filename,
-                ]
-                refused = _refuse_args(cmd)
-                if refused is not None:
-                    self.error.emit(refused)
-                    return
-                try:
-                    result = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        cwd=p["exe_dir"],
-                        creationflags=_NO_WINDOW,
-                    )
-                except OSError as exc:
-                    retries += 1
-                    self.error.emit(
-                        f"Could not start the exe ({exc}); retry {retries}"
-                    )
-                    self._retry_pause()
-                    break
-                if result.returncode != 0:
-                    msg, fatal = _failure(f"{tag} acquisition", result.returncode)
+                filepath, problem, fatal = self._acquire_into(
+                    exe_path, f"live_{tag}", nframes, exposure_ticks
+                )
+                if problem is not None:
                     if fatal:
-                        self.error.emit(msg)
+                        if problem != "stopped":
+                            self.error.emit(problem)
                         return
                     retries += 1
-                    self.error.emit(
-                        f"{tag} acquisition failed (exit code "
-                        f"{result.returncode}), retrying [{retries}]: "
-                        f"{result.stderr.strip()}"
-                    )
+                    self.error.emit(f"{tag}: {problem}; retrying [{retries}]")
                     self._retry_pause()
                     break
 
                 try:
                     quad, frames_q, read_q = accumulate_hitmap(
-                        filepath, nframes, mode
+                        filepath, nframes, mode, should_abort=self._stopping
                     )
+                except AccumulationAborted:
+                    return
                 except Exception as exc:  # noqa: BLE001 - see _run_32
                     # One unusable quadrant means no composite frame this
                     # round; take the next cycle rather than ending the view.
@@ -722,7 +769,7 @@ class LiveViewWorker(QThread):
 
             if self._abort:
                 return
-            if len(quad_maps) < len(self._SPAD_LAYOUT):
+            if len(quad_maps) < len(SPAD_LAYOUT):
                 continue  # a quadrant needs retrying; start the next cycle
             retries = 0
 
@@ -731,20 +778,9 @@ class LiveViewWorker(QThread):
             # that quadrant actually measured -- no quadrant is scaled to
             # match another. Quadrants that delivered nothing keep a frame
             # count of 0 and are reported rather than filled in.
-            hitmap64 = np.zeros((64, 64), dtype=np.float64)
-            frames64 = np.zeros((64, 64), dtype=np.float64)
-            for tag, (dr, dc) in self._SPAD_LAYOUT.items():
-                quad, used = quad_maps[tag]
-                rows = np.arange(32) * 2 + dr
-                cols = np.arange(32) * 2 + dc
-                hitmap64[np.ix_(rows, cols)] = quad
-                frames64[np.ix_(rows, cols)] = used
+            hitmap64, frames64 = stitch_quadrants(quad_maps)
 
             frames_by_tag = {t: used for t, (_, used) in quad_maps.items()}
-            empty = [t for t, used in frames_by_tag.items() if not used]
-            if empty:
-                self.stage.emit(f"No data from {', '.join(empty)}")
-
             live, unit, live_source = live_time_per_frame(
                 mode, p["firmware_version"], exposure_ticks * CLK_PERIOD
             )
@@ -785,8 +821,13 @@ class DataQualityWorker(QThread):
         super().__init__()
         self.params = params
         self._abort = False
+        self.done = False
 
     def abort(self):
+        self._abort = True
+
+    def kill(self):
+        """Same as 'abort': there is no child process to end."""
         self._abort = True
 
     def run(self):
@@ -806,8 +847,10 @@ class DataQualityWorker(QThread):
                 should_abort=lambda: self._abort,
             )
         except Exception as exc:  # noqa: BLE001 - last-resort reporter
+            self.done = True
             self.error.emit(str(exc))
             return
+        self.done = True
         self.finished.emit(summary)
 
     def _on_progress(self, done: int, total: int):

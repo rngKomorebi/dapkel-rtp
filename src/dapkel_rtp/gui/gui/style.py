@@ -569,9 +569,16 @@ def apply_qss(app, base_fs: int = DEFAULT_UI_FONT_PX) -> None:
 
     *base_fs* is the size the window would pick for itself; a size set in
     Preferences overrides it.
+
+    Skipped when the stylesheet would come out the same: restyling restyles
+    every widget (about 0.13 s), and a plot-font change -- one step of a spin
+    box -- leaves the interface's stylesheet exactly as it was.
     """
     t = current_theme()
-    app.setStyleSheet(make_qss(ui_font_px(base_fs), t))
+    qss = make_qss(ui_font_px(base_fs), t)
+    if app.styleSheet() == qss:
+        return
+    app.setStyleSheet(qss)
     pal = app.palette()
     pal.setColor(QPalette.Active,   QPalette.ButtonText, QColor(t.text_dim))
     pal.setColor(QPalette.Inactive, QPalette.ButtonText, QColor(t.text_dim))

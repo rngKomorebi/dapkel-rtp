@@ -24,6 +24,7 @@ the lab PC keep their own.
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass, replace
 
 from PyQt5 import QtCore
@@ -533,22 +534,57 @@ def preset_names() -> list[tuple[str, str]]:
     return [(key, theme.name) for key, theme in PRESETS.items()]
 
 
-def _clamp(value, bounds) -> int:
+def _as_int(value) -> int:
+    """A stored number as an int: '16', 16 and '16.5' all read as 16.
+
+    Raises TypeError or ValueError for anything that is not a number.
+    """
+    return int(float(value))
+
+
+def _clamp(value, bounds, default: int | None = None) -> int:
+    """*value* kept inside *bounds*; *default* (else the low bound) if unreadable."""
     low, high = bounds
     try:
-        value = int(value)
+        value = _as_int(value)
     except (TypeError, ValueError):
-        value = low
+        value = low if default is None else default
     return max(low, min(high, value))
 
 
 def _ui_font(value) -> int:
     """Auto, or a size inside the range -- never a size outside it."""
     try:
-        value = int(value)
+        value = _as_int(value)
     except (TypeError, ValueError):
         return UI_FONT_AUTO
     return UI_FONT_AUTO if value == UI_FONT_AUTO else _clamp(value, UI_FONT_RANGE)
+
+
+_HEX_COLOUR = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def _valid_override(name: str, raw):
+    """A stored override as the theme needs it, or None if it is unusable.
+
+    Colours must be '#rrggbb' -- the only form the colour arithmetic and the
+    stylesheet take, and a check that keeps anything like ';}' out of the
+    stylesheet. The colormap must be one matplotlib has. 'grid_on' is a bool,
+    which QSettings may hand back as the string 'true' or 'false'.
+    """
+    if name in _BOOL_FIELDS:
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str) and raw.lower() in ("true", "false"):
+            return raw.lower() == "true"
+        return None
+    if not isinstance(raw, str):
+        return None
+    if name == "colormap":
+        import matplotlib
+
+        return raw if raw in matplotlib.colormaps else None
+    return raw if _HEX_COLOUR.fullmatch(raw) else None
 
 
 class ThemeManager(QtCore.QObject):
@@ -660,34 +696,49 @@ class ThemeManager(QtCore.QObject):
     def load(self):
         """Read the stored settings, skipping anything unrecognised.
 
-        A preset that was renamed, a field written by a newer version: ignored
-        rather than raised. A registry entry is not something the user can
-        easily repair, so it must never stop the application opening.
+        A preset that was renamed, a field written by a newer version, a
+        number that is not a number, a colour that does not parse, a colormap
+        matplotlib no longer has: each is ignored rather than raised. A
+        registry entry is not something the user can easily repair, so it
+        must never stop the application opening.
+
+        Values are read untyped and checked here. Asking QSettings for
+        ``type=int`` raises TypeError on a stored "abc" -- which, raised while
+        the theme manager is built, stopped the app at every start.
         """
         s = self._settings
         s.beginGroup("theme")
-        key = s.value("preset", DEFAULT_PRESET, type=str)
-        self._preset_key = key if key in PRESETS else DEFAULT_PRESET
-        self._ui_font_size = _ui_font(
-            s.value("ui_font_size", DEFAULT_UI_FONT_SIZE, type=int)
-        )
-        self._plot_font_size = _clamp(
-            s.value("plot_font_size", DEFAULT_PLOT_FONT_SIZE, type=int),
-            PLOT_FONT_RANGE,
-        )
+        try:
+            key = s.value("preset", DEFAULT_PRESET)
+            self._preset_key = key if key in PRESETS else DEFAULT_PRESET
+            self._ui_font_size = _ui_font(
+                s.value("ui_font_size", DEFAULT_UI_FONT_SIZE)
+            )
+            self._plot_font_size = _clamp(
+                s.value("plot_font_size", DEFAULT_PLOT_FONT_SIZE),
+                PLOT_FONT_RANGE,
+                default=DEFAULT_PLOT_FONT_SIZE,
+            )
 
-        self._overrides.clear()
-        fields = set(Theme.__dataclass_fields__)
-        s.beginGroup("overrides")
-        for name in s.childKeys():
-            if name not in fields or name in UNOVERRIDABLE:
-                continue
-            if name in _BOOL_FIELDS:
-                self._overrides[name] = s.value(name, type=bool)
-            else:
-                self._overrides[name] = s.value(name, type=str)
-        s.endGroup()
-        s.endGroup()
+            self._overrides.clear()
+            fields = set(Theme.__dataclass_fields__)
+            s.beginGroup("overrides")
+            try:
+                for name in s.childKeys():
+                    if name not in fields or name in UNOVERRIDABLE:
+                        continue
+                    value = _valid_override(name, s.value(name))
+                    if value is not None:
+                        self._overrides[name] = value
+            finally:
+                s.endGroup()
+        except Exception:  # noqa: BLE001 - a bad store must not stop startup
+            self._preset_key = DEFAULT_PRESET
+            self._overrides.clear()
+            self._ui_font_size = DEFAULT_UI_FONT_SIZE
+            self._plot_font_size = DEFAULT_PLOT_FONT_SIZE
+        finally:
+            s.endGroup()
 
     def save(self):
         s = self._settings

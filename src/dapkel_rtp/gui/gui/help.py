@@ -97,12 +97,20 @@ class HelpWindow(QtWidgets.QWidget):
         theme_manager().changed.connect(self._render)
 
     def _render(self):
-        """Lay the guide out in the current theme, keeping the reader's place."""
+        """Lay the guide out in the current theme, keeping the reader's place.
+
+        The place is kept as a fraction of the document, restored once the
+        new layout has run: straight after setHtml the document is not laid
+        out yet, so the scroll bar's range is short and a pixel position past
+        it was cut down to it -- the reader landed further up than they were.
+        """
         bar = self.browser.verticalScrollBar()
-        position = bar.value()
+        fraction = bar.value() / bar.maximum() if bar.maximum() else 0.0
         self.browser.document().setDefaultStyleSheet(_guide_css())
         self.browser.setHtml(_guide_html())
-        bar.setValue(position)
+        QtCore.QTimer.singleShot(
+            0, lambda: bar.setValue(round(fraction * bar.maximum()))
+        )
 
     def show_section(self, anchor: str | None = None):
         """Bring the window up, scrolled to *anchor* when one is given."""

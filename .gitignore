@@ -37,6 +37,15 @@ Thumbs.db
 *.bin
 src/dapkel_rtp/functions/helpers/data/
 src/dapkel_rtp/functions/helpers/live/
+# Other folders acquisitions are written into: a manual test folder, and the
+# output of the scripts in scripts/legacy/ (and where they wrote it before
+# they moved there). Ignored whole, so a metadata.json written beside the
+# data cannot be committed by accident either.
+src/dapkel_rtp/functions/helpers/test_manual/
+src/dapkel_rtp/functions/helpers/test_DCR_python/
+src/dapkel_rtp/functions/helpers/exposure_sweep/
+src/dapkel_rtp/functions/tools/
+scripts/legacy/output/
 
 # The exe writes this next to every acquisition. Nothing reads it (see
 # CHANGELOG: it is not a usable frame period), and a stale copy misleads humans.

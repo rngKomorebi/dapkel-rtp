@@ -17,11 +17,13 @@ Everything shown is counted out of the raw data, never modelled:
 * the colour scale spans the full measured range — hot pixels are shown as
   measured, nothing is clipped or smoothed;
 * the colourbar is a photon rate, and both modes divide by the same thing —
-  the frame length, stated by the selected firmware and the shutter time
-  (9 µs fixed under short_exposure, shutter + 9 µs under long_exposure). Count
-  mode reads as cps, timestamp mode as Hz, bounded by one firing per frame.
-  Nothing is read out of frame_rate_cnt.txt: that counter is not a frame
-  period, see dapkel_rtp.functions.timing.
+  the *live* time of each frame, the part a pixel can see a photon in: the
+  open shutter under short_exposure (the rest of the fixed 9 µs frame is
+  readout), the whole shutter + 9 µs frame under long_exposure. The label
+  beside the Shutter box states it. Count mode reads as cps, timestamp mode as
+  Hz, bounded by one firing per frame. Nothing is read out of
+  frame_rate_cnt.txt: that counter is not a frame period, see
+  dapkel_rtp.functions.timing.
 * timestamp mode also states the peak occupancy — the fraction of frames the
   single busiest pixel fired in, with that pixel's Row/Column, not an array
   average. It is the measured count over the measured frames, shown bare with
@@ -78,13 +80,24 @@ from dapkel_rtp.functions.hitmap import (
     photon_rate,
 )
 
+from dapkel_rtp.functions.hitmap import SPAD_LAYOUT
+
 from ._paths import (
     BITFILE_NAME,
     FIRMWARE_LONG_EXPOSURE,
     FIRMWARE_SHORT_EXPOSURE,
     functions_dir,
     masks_dir,
+    preset_masks_dir,
     programs_dir,
+)
+from .acquisition_common import (
+    DEFAULT_CHIP_STATE,
+    EXP_UI,
+    FIRMWARE_TIP,
+    FRAME_READOUT_US,
+    SettingsDialog,
+    chip_config_from_state,
 )
 from .firmware_store import is_custom, label_of, resolve_bitstream, timing_of
 from .firmware_widgets import FirmwareCombo
@@ -92,16 +105,16 @@ from .fpga_state import FPGA
 from .pixel_mask import (
     PixelMaskWindow,
     SaveMaskDialog,
-    mask_key,
     read_mask_file,
     saved_pixels,
     write_mask_file,
 )
 from .style import restyle_figure
 from .theme import current_theme, theme_manager
-from .tab_acquisition import EXP_UI, FIRMWARE_TIP, FRAME_READOUT_US, SettingsDialog
 from .widgets import FRAME_MAX
 from .worker import LiveViewWorker, PowerMgtWorker
+
+HW_NAME = "Live View"
 
 # Tooltip for Frames/acq, kept in one place: it is re-set on every mode change.
 # Unlike the acquisition tabs this box is free-running, not stepped to the
@@ -138,17 +151,7 @@ class LiveViewTab(QWidget):
         super().__init__()
         self._worker: LiveViewWorker | None = None
         self._pwr_worker: PowerMgtWorker | None = None
-        self._chip_state: dict = {
-            "chip_debug": False,
-            "chip_timing": True,
-            "clk_shift": False,
-            "chip_artif_rdout": False,
-            "single_shot_noise": False,
-            "memory_select0": False,
-            "memory_select1": False,
-            "debug_last_row": False,
-            "external_frame_trigger": False,
-        }
+        self._chip_state: dict = dict(DEFAULT_CHIP_STATE)
         self._exe_dir = functions_dir()
         self._frame_count = 0
         # Cached plot artists; rebuilt only on shape/canvas-size change so a
@@ -169,9 +172,10 @@ class LiveViewTab(QWidget):
         # Boards the mask was last saved for or loaded from, offered again
         # the next time it is saved.
         self._mask_boards = ("", "")
-        # (program, firmware) pair this tab last programmed; shared with the
-        # other tabs via fpga_state so nobody acts on a stale belief.
-        self._pwr_mgt_state: tuple[str, str] | None = None
+        # What is loaded is the shared FPGA state (see fpga_state), read from
+        # there like every other tab does -- this tab used to keep a private
+        # copy, so a program loaded by another tab went unnoticed here. Only
+        # the in-flight request is local.
         self._pwr_mgt_pending_state: tuple[str, str] | None = None
         self._startup_complete = False
         self._build_ui()
@@ -185,6 +189,11 @@ class LiveViewTab(QWidget):
         self._on_mode_change(self.mode_combo.currentIndex())
         self._startup_complete = True
         theme_manager().changed.connect(self._apply_theme)
+        FPGA.changed.connect(self._refresh_controls)
+        FPGA.busy_changed.connect(self._refresh_controls)
+        # The FPGA state outlives a window rebuilt in the same interpreter, so
+        # a program loaded in the previous run may already match.
+        self._refresh_controls()
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -200,12 +209,12 @@ class LiveViewTab(QWidget):
             "Folder for the live-view .bin file…"
         )
         self.folder_edit.setMinimumHeight(32)
-        browse_btn = QPushButton("Browse…")
-        browse_btn.setFixedWidth(90)
-        browse_btn.setFixedHeight(32)
-        browse_btn.clicked.connect(self._browse_folder)
+        self.browse_btn = QPushButton("Browse…")
+        self.browse_btn.setFixedWidth(90)
+        self.browse_btn.setFixedHeight(32)
+        self.browse_btn.clicked.connect(self._browse_folder)
         out_lay.addWidget(self.folder_edit)
-        out_lay.addWidget(browse_btn)
+        out_lay.addWidget(self.browse_btn)
         root.addWidget(out_grp)
 
         # ---- Compact params row ----
@@ -225,10 +234,11 @@ class LiveViewTab(QWidget):
         self.program_combo.setMinimumWidth(130)
         params.addWidget(self.program_combo)
 
-        # The preview's rate divides by the frame length, and the frame length
-        # depends on the firmware -- 9 µs fixed, or shutter + 9 µs. Without
-        # knowing which, the colourbar would be a number with no defensible
-        # unit, which is what reading it out of frame_rate_cnt.txt used to be.
+        # The preview's rate divides by the live time per frame, and that
+        # depends on the firmware -- the shutter inside a fixed 9 µs frame, or
+        # the whole shutter + 9 µs frame. Without knowing which, the colourbar
+        # would be a number with no defensible unit, which is what reading it
+        # out of frame_rate_cnt.txt used to be.
         params.addWidget(QLabel("Firmware:"))
         self.firmware_combo = FirmwareCombo(compact=True)
         self.firmware_combo.setMinimumWidth(175)
@@ -260,10 +270,12 @@ class LiveViewTab(QWidget):
         self.frame_label = QLabel()
         self.frame_label.setObjectName("monoLabel")
         self.frame_label.setToolTip(
-            "One frame's length, from the firmware and the shutter time.\n"
-            "The previewed rate does not divide by this but by the live\n"
-            "(shutter-open) part of it, as dapkel does — under\n"
-            "short_exposure the rest of the frame is readout."
+            "What the previewed rate divides by: the live (photon-sensitive)\n"
+            "time of each frame, times the frames counted.\n"
+            "short_exposure: the open shutter time. The frame is a fixed\n"
+            "9 µs, and the rest of it is readout, which sees no photons.\n"
+            "long_exposure: the whole frame, shutter + 9 µs.\n"
+            "This is what dapkel divides by offline, so the two agree."
         )
         params.addWidget(self.frame_label)
 
@@ -273,10 +285,10 @@ class LiveViewTab(QWidget):
 
         params.addStretch()
 
-        settings_btn = QPushButton("⚙  Settings")
-        settings_btn.setFixedWidth(120)
-        settings_btn.clicked.connect(self._open_settings)
-        params.addWidget(settings_btn)
+        self.settings_btn = QPushButton("⚙  Settings")
+        self.settings_btn.setFixedWidth(120)
+        self.settings_btn.clicked.connect(self._open_settings)
+        params.addWidget(self.settings_btn)
 
         root.addLayout(params)
 
@@ -396,29 +408,84 @@ class LiveViewTab(QWidget):
             programs[tag] = fp
         return programs
 
-    def _on_mode_change(self, idx: int):
-        is_64 = idx == 1
-        # Each mode keeps its own mask: (5, 12) is a different SPAD in each.
-        self.mask_window.set_shape(*((64, 64) if is_64 else (32, 32)))
-        self.mask_label.setText(self.mask_window.summary())
+    def _is_64(self) -> bool:
+        return self.mode_combo.currentIndex() == 1
+
+    def _running(self) -> bool:
+        """The preview is running (its worker has not reported back yet)."""
+        return self._worker is not None and not self._worker.done
+
+    def _programming(self) -> bool:
+        """This tab's Power Mgt has not reported back yet."""
+        return self._pwr_worker is not None and not self._pwr_worker.done
+
+    def _refresh_controls(self):
+        """Enable Power Mgt, Start and the selectors for what is true now.
+
+        Start in 32x32 mode needs the shared FPGA state to hold this tab's
+        program and firmware -- loaded here or on another tab, it is the same
+        board -- and no other tab to be using the camera. Nothing changes while
+        this tab's own preview or Power Mgt runs: their finished handlers call
+        this again.
+        """
+        if self._running() or self._programming():
+            return
+        is_64 = self._is_64()
+        self.mode_combo.setEnabled(True)
         self.program_combo.setEnabled(not is_64)
+        for w in (
+            self.firmware_combo,
+            self.folder_edit,
+            self.browse_btn,
+            self.settings_btn,
+        ):
+            w.setEnabled(True)
+        other = FPGA.busy_for(HW_NAME)
+        if other is not None:
+            self.pwr_btn.setEnabled(False)
+            self.start_btn.setEnabled(False)
+            self.start_btn.setToolTip(f"{other} is using the camera.")
+            return
         self.pwr_btn.setEnabled(not is_64)
+        if timing_of(self._firmware()) is None:
+            self.start_btn.setEnabled(False)
+            self.start_btn.setToolTip(
+                f"The firmware {label_of(self._firmware())} is no longer in "
+                "the firmware folder. Choose another one."
+            )
+            return
         if is_64:
-            self.nframes_spin.setToolTip(_NFRAMES_TIP_64)
             self.start_btn.setEnabled(True)
             self.start_btn.setToolTip(
                 "Cycles S0C → S1C → S2C → S3C each frame, reprogramming the "
                 "FPGA between quadrants; slower than single-channel mode."
             )
+            return
+        ready = FPGA.loaded == (self.program_combo.currentData(), self._firmware())
+        self.start_btn.setEnabled(ready)
+        self.start_btn.setToolTip(
+            ""
+            if ready
+            else "The FPGA does not hold this program and firmware — "
+            "press Power Mgt."
+        )
+
+    def _on_mode_change(self, idx: int):
+        is_64 = idx == 1
+        # Each mode keeps its own mask: (5, 12) is a different SPAD in each.
+        self.mask_window.set_shape(*((64, 64) if is_64 else (32, 32)))
+        self.mask_label.setText(self.mask_window.summary())
+        self.nframes_spin.setToolTip(_NFRAMES_TIP_64 if is_64 else _NFRAMES_TIP_32)
+        if is_64:
+            self._refresh_controls()
         else:
-            self.nframes_spin.setToolTip(_NFRAMES_TIP_32)
             self._on_program_change(self.program_combo.currentIndex())
 
     def _on_live_param_change(self, _value=None):
         """Push nframes/exposure edits into the running worker's params dict
         so they take effect on the next acquisition instead of only after a
         Stop/Start cycle."""
-        if self._worker is None or not self._worker.isRunning():
+        if not self._running():
             return
         self._worker.params["nframes"] = self.nframes_spin.value()
         self._worker.params["exposure_time"] = round(
@@ -456,13 +523,23 @@ class LiveViewTab(QWidget):
         self._on_program_change(self.program_combo.currentIndex())
 
     def _refresh_frame_label(self):
-        """Show the frame length the previewed rate divides by."""
-        frame_us = (
-            self.exp_spin.value() + FRAME_READOUT_US
-            if self._timing() == FIRMWARE_LONG_EXPOSURE
-            else FRAME_READOUT_US
-        )
-        self.frame_label.setText(f"{frame_us:.3f} µs/frame")
+        """Show what the previewed rate divides by: the live time per frame.
+
+        Under short_exposure that is the open shutter, not the 9 µs frame --
+        the rest of the frame is readout. A label naming the frame length here
+        read 45x off at a 0.2 µs shutter for anyone converting the colourbar
+        back to counts.
+        """
+        shutter_us = self.exp_spin.value()
+        if self._timing() == FIRMWARE_LONG_EXPOSURE:
+            frame_us = shutter_us + FRAME_READOUT_US
+            self.frame_label.setText(f"live = frame = {frame_us:.3f} µs")
+        elif shutter_us > 0:
+            self.frame_label.setText(
+                f"live {shutter_us:.3f} µs of {FRAME_READOUT_US:.0f} µs frame"
+            )
+        else:
+            self.frame_label.setText("live time unknown (shutter 0)")
 
     def _on_program_change(self, _idx: int):
         """Auto-run Power Mgt whenever the selected program actually
@@ -472,20 +549,21 @@ class LiveViewTab(QWidget):
         current selection, so an unchanged program doesn't reprogram."""
         if not self._startup_complete:
             return  # still constructing; don't auto-fire before ready
-        if self.stop_btn.isEnabled():
-            return  # live view currently running; state will settle on stop
-        if self.mode_combo.currentIndex() == 1:
+        if self._running() or self._programming():
+            return  # the state will settle when that finishes
+        if self._is_64():
+            self._refresh_controls()
             return  # 64x64 mode manages its own programming per quadrant
-        if self._pwr_worker is not None and self._pwr_worker.isRunning():
-            return  # a Power Mgt run is already in flight
+        if FPGA.busy_for(HW_NAME) is not None:
+            self._refresh_controls()
+            return  # another tab is using the camera; do not reprogram it
 
         current = self.program_combo.currentData()
         if current is None:
             return
 
-        if (current, self._firmware()) == self._pwr_mgt_state:
-            self.start_btn.setEnabled(True)
-            self.start_btn.setToolTip("")
+        if (current, self._firmware()) == FPGA.loaded:
+            self._refresh_controls()
         else:
             self._run_pwr_mgt()
 
@@ -521,10 +599,13 @@ class LiveViewTab(QWidget):
             )
             return
 
-        self.pwr_btn.setEnabled(False)
-        self.start_btn.setEnabled(False)
-        self.program_combo.setEnabled(False)
-        self.firmware_combo.setEnabled(False)
+        if not FPGA.claim(HW_NAME):
+            self.status_label.setText(
+                f"⚠  {FPGA.owner} is using the camera — stop it there first."
+            )
+            return
+
+        self._lock_controls()
         self.status_label.setText(
             f"Initialising FPGA ({label_of(firmware)})…"
         )
@@ -534,49 +615,70 @@ class LiveViewTab(QWidget):
         self._pwr_worker.finished.connect(self._on_pwr_mgt_finished)
         self._pwr_worker.start()
 
+    def _lock_controls(self):
+        """Grey out everything that must not change while the camera is in use.
+
+        The program and firmware selectors included: changing them mid-run
+        used to relabel the shutter and the program on screen while the
+        worker carried on with the old ones, so the rate's divisor and the
+        reduction no longer matched what was shown.
+        """
+        for w in (
+            self.mode_combo,
+            self.program_combo,
+            self.firmware_combo,
+            self.folder_edit,
+            self.browse_btn,
+            self.settings_btn,
+            self.pwr_btn,
+            self.start_btn,
+        ):
+            w.setEnabled(False)
+
     def _on_pwr_mgt_finished(self, success: bool, msg: str):
-        self.pwr_btn.setEnabled(True)
-        self.program_combo.setEnabled(True)
-        self.firmware_combo.setEnabled(True)
         if success:
-            self._pwr_mgt_state = self._pwr_mgt_pending_state
             FPGA.set_loaded(*self._pwr_mgt_pending_state)
-            # Live View only re-enables Start once mode/program still match
-            # what was just programmed; re-check rather than force True.
-            self._on_program_change(self.program_combo.currentIndex())
+        else:
+            # A failed or interrupted Power Mgt leaves the FPGA in a state
+            # nobody knows; claiming the old program would be a guess.
+            FPGA.clear()
+        FPGA.release(HW_NAME)
         self.status_label.setText(("✓ " if success else "✗ ") + msg)
+        self._refresh_controls()
 
     def _start(self):
-        folder = self.folder_edit.text()
+        folder = self.folder_edit.text().strip()
         if not folder:
             self.status_label.setText("⚠  Select an output folder first.")
             return
+        # Absolute: the exe runs from its own folder, so a relative path would
+        # put the .bin there while this tab read it from somewhere else.
+        folder = os.path.abspath(folder)
+        if timing_of(self._firmware()) is None:
+            self.status_label.setText(
+                f"⚠  The firmware {label_of(self._firmware())} is no longer "
+                "in the firmware folder. Choose another one."
+            )
+            self._refresh_controls()
+            return
 
-        s = self._chip_state
-        chip_config = (
-            int(s["external_frame_trigger"]) << 8
-            | int(s["debug_last_row"]) << 7
-            | int(s["memory_select1"]) << 6
-            | int(s["memory_select0"]) << 5
-            | int(s["single_shot_noise"]) << 4
-            # bit 3 reserved/unused
-            | int(s["chip_artif_rdout"]) << 2
-            | int(s["chip_timing"]) << 1
-            | int(s["chip_debug"])
-        )
+        chip_config = chip_config_from_state(self._chip_state)
         exposure_time = round(self.exp_spin.value() * 1e-6 / CLK_PERIOD)
 
-        mode_64 = self.mode_combo.currentIndex() == 1
-        if mode_64:
-            # 64x64 reprograms per quadrant inside the worker loop, so from now
-            # on what is loaded is whichever quadrant ran last. Unknown is the
-            # honest answer; see fpga_state.
-            FPGA.clear()
-            self._pwr_mgt_state = None
+        if self._is_64():
+            # Every check that can refuse the start comes before FPGA.clear(),
+            # so a refused start leaves the other tabs' Run as it was.
             quadrant_programs = self._resolve_quadrant_programs()
             if quadrant_programs is None:
                 self.status_label.setText(
                     "⚠  Missing one or more of program_S0C/S1C/S2C/S3C.txt"
+                )
+                return
+            bits = resolve_bitstream(self._firmware())
+            if bits.bitfile is None:
+                self.status_label.setText(
+                    f"⚠  No {BITFILE_NAME} for {label_of(self._firmware())} "
+                    f"in {os.path.join(bits.cwd, 'bitfile')}."
                 )
                 return
             params = {
@@ -587,7 +689,7 @@ class LiveViewTab(QWidget):
                 "folder": folder,
                 "mode_64": True,
                 "quadrant_programs": quadrant_programs,
-                "pwr_cwd": resolve_bitstream(self._firmware()).cwd,
+                "pwr_cwd": bits.cwd,
                 "firmware_version": self._timing(),
                 # All four quadrant programs are S*C, hence count mode; read
                 # it off one of them rather than hardcoding the reduction.
@@ -597,6 +699,12 @@ class LiveViewTab(QWidget):
             program_path = self.program_combo.currentData()
             if not program_path or not os.path.isfile(program_path):
                 self.status_label.setText("⚠  Program file not found.")
+                return
+            if FPGA.loaded != (program_path, self._firmware()):
+                self.status_label.setText(
+                    "⚠  The FPGA does not hold this program — press Power Mgt."
+                )
+                self._refresh_controls()
                 return
             params = {
                 "exe_dir": self._exe_dir,
@@ -612,14 +720,23 @@ class LiveViewTab(QWidget):
                 "hitmap_mode": mode_for_program(program_path),
             }
 
+        if not FPGA.claim(HW_NAME):
+            self.status_label.setText(
+                f"⚠  {FPGA.owner} is using the camera — stop it there first."
+            )
+            return
+        if params["mode_64"]:
+            # 64x64 reprograms per quadrant inside the worker loop, so from now
+            # on what is loaded is whichever quadrant ran last. Unknown is the
+            # honest answer; see fpga_state.
+            FPGA.clear()
+
         self._frame_count = 0
         # Force a clean rebuild for this run. The shape is kept, so a run on
         # the same map keeps the zoom the last one was left at.
         self._plot_im = None
-        self.mode_combo.setEnabled(False)
-        self.start_btn.setEnabled(False)
+        self._lock_controls()
         self.stop_btn.setEnabled(True)
-        self.pwr_btn.setEnabled(False)
         self.status_label.setText("Starting live view…")
 
         self._worker = LiveViewWorker(params)
@@ -641,16 +758,12 @@ class LiveViewTab(QWidget):
         self.status_label.setText(f"⚠  {msg}")
 
     def _on_finished(self):
-        is_64 = self.mode_combo.currentIndex() == 1
-        self.mode_combo.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.pwr_btn.setEnabled(not is_64)
-        if is_64:
-            self.start_btn.setEnabled(True)
-        else:
-            # FPGA is still programmed for the same program from before this
-            # run, so re-enable Start without forcing another Power Mgt call.
-            self._on_program_change(self.program_combo.currentIndex())
+        FPGA.release(HW_NAME)
+        # Start comes back only if the FPGA still holds the selected program
+        # (32x32) -- re-checked, not forced, so a program loaded elsewhere
+        # meanwhile is noticed.
+        self._refresh_controls()
         self.status_label.setText(f"Stopped after {self._frame_count} frame(s).")
 
     def _apply_theme(self):
@@ -801,12 +914,23 @@ class LiveViewTab(QWidget):
         # Masked pixels are left out of everything read off the map -- the
         # colour scale, the stats, the peak occupancy -- and drawn blank with
         # a cross, so a hot pixel stops setting the scale once it is masked.
-        self.mask_window.set_shape(rows, cols)
+        # The mask is the one for this map's shape; which mask the mask window
+        # shows and edits follows the Mode box, not the last map drawn.
         masked = self.mask_window.mask_for(rows, cols)
         n_masked = int(masked.sum())
-        shown = data[~masked]
+        # A 64x64 quadrant that delivered no frame has no measurement at all:
+        # drawn blank and left out of the stats like a masked pixel, rather
+        # than entering the mean, the median and the colour floor as zeros.
+        frames_arr = np.asarray(frames, dtype=np.float64)
+        no_data = (
+            frames_arr <= 0
+            if frames_arr.shape == data.shape
+            else np.zeros(data.shape, dtype=bool)
+        )
+        excluded = masked | no_data
+        shown = data[~excluded]
         if not shown.size:
-            shown = np.zeros(1)  # every pixel masked: nothing left to scale to
+            shown = np.zeros(1)  # every pixel excluded: nothing left to scale to
 
         # Full measured range of the unmasked pixels: each is drawn as
         # counted, hot ones included. Nothing is clipped and the scale is not
@@ -865,7 +989,7 @@ class LiveViewTab(QWidget):
             or self._plot_canvas_size != canvas_size
             or self._plot_clabel != clabel
         )
-        display = np.ma.masked_array(data, mask=masked)
+        display = np.ma.masked_array(data, mask=excluded)
         if needs_rebuild:
             self._rebuild_plot(display, rows, cols, clabel, clim, title)
         else:
@@ -905,6 +1029,13 @@ class LiveViewTab(QWidget):
                 status += ", no pixel fired in any frame"
         if n_masked:
             status += f", {n_masked} masked pixel(s) left out"
+        empty = [
+            tag
+            for tag in SPAD_LAYOUT
+            if not payload.get("frames_by_tag", {}).get(tag, 1)
+        ]
+        if empty:
+            status += f", no data from {', '.join(empty)} (left blank)"
         if read < frames_req:
             status += f"  [only {read} frames in the file]"
         self.status_label.setText(status)
@@ -941,7 +1072,11 @@ class LiveViewTab(QWidget):
         if os.path.isfile(path):
             try:
                 existing = read_mask_file(path)
+                # Checked like a load would check it: a hand-edited file whose
+                # entries are not [row, col] pairs is unreadable, not a crash.
+                before = saved_pixels(existing, rows, cols)
             except (OSError, ValueError) as err:
+                existing = None
                 answer = QMessageBox.question(
                     self,
                     "Save mask",
@@ -951,8 +1086,7 @@ class LiveViewTab(QWidget):
                 if answer != QMessageBox.Yes:
                     return
             else:
-                before = existing["masks"].get(mask_key(rows, cols))
-                if before is not None and sorted(map(tuple, before)) != pixels:
+                if before is not None and sorted(before) != pixels:
                     answer = QMessageBox.question(
                         self,
                         "Save mask",
@@ -972,17 +1106,30 @@ class LiveViewTab(QWidget):
             f"Saved {len(pixels)} masked pixel(s) ({rows}×{cols}) to {path}"
         )
 
+    @staticmethod
+    def _mask_files() -> dict[str, str]:
+        """Saved masks by name: the shipped presets, then the user's own.
+
+        A mask the user saved under a preset's name replaces that preset in
+        the list, so their own measurement always wins.
+        """
+        found: dict[str, str] = {}
+        for folder in (preset_masks_dir(), masks_dir()):
+            for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
+                found[os.path.splitext(os.path.basename(path))[0]] = path
+        return dict(sorted(found.items()))
+
     def _load_mask(self):
         """Replace the mask of the map in view with a saved one."""
         rows, cols = self.mask_window.shape
-        folder = masks_dir()
-        paths = sorted(glob.glob(os.path.join(folder, "*.json")))
-        if not paths:
+        files = self._mask_files()
+        if not files:
             QMessageBox.information(
-                self, "Load mask", f"No saved masks yet in\n{folder}"
+                self, "Load mask", f"No saved masks yet in\n{masks_dir()}"
             )
             return
-        names = [os.path.splitext(os.path.basename(p))[0] for p in paths]
+        names = list(files)
+        paths = list(files.values())
         name, ok = QInputDialog.getItem(
             self,
             "Load mask",
@@ -1009,9 +1156,10 @@ class LiveViewTab(QWidget):
             )
             return
         self.mask_window.replace(pixels)
-        self._mask_boards = (
-            data.get("daughterboard", ""),
-            data.get("motherboard", ""),
+        # Strings only: they are typed back into the Save dialog's boxes.
+        self._mask_boards = tuple(
+            value if isinstance(value, str) else ""
+            for value in (data.get("daughterboard"), data.get("motherboard"))
         )
         self.status_label.setText(
             f"Loaded {len(pixels)} masked pixel(s) ({rows}×{cols}) from {path}"
@@ -1042,6 +1190,17 @@ class LiveViewTab(QWidget):
         # first Ctrl+click after clicking elsewhere would look like a plain one.
         if QApplication.keyboardModifiers() & Qt.ControlModifier:
             rows, cols = self._plot_shape
+            if (rows, cols) != self.mask_window.shape:
+                # The map on screen is left from the other mode. Its pixel
+                # (row, col) is a different SPAD, and may not even exist, in
+                # the mask the Mode box now selects.
+                mr, mc = self.mask_window.shape
+                self.status_label.setText(
+                    f"⚠  This {rows}×{cols} map is from the other mode; the "
+                    f"mask being edited is the {mr}×{mc} one. Start the "
+                    "preview in this mode, or switch Mode back, to mask here."
+                )
+                return
             row, col = int(round(event.ydata)), int(round(event.xdata))
             if 0 <= row < rows and 0 <= col < cols:
                 self.mask_window.toggle(row, col)

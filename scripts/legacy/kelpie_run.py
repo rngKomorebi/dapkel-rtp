@@ -3,15 +3,28 @@
 Equivalent to Kelpie_run.m — captures a large dataset, decodes timestamps
 and photon counts, then computes timing histograms, DCR, and PDE.
 
-NOTE: Kelpie_v2.ex_ and Kelpie_v2_pwr_mgt.ex_ must be renamed to .exe
-      before running this script.
+LEGACY REFERENCE SCRIPT. Not used by the app, and not part of the package:
+it was moved here from dapkel_rtp/functions/helpers/ because it starts the
+camera the moment it is imported. Its settings predate the app (clk_shift 0,
+the legacy single bitstream); the app's own values are in
+dapkel_rtp.gui.gui.worker. Run it deliberately, top to bottom, with the
+camera connected.
 """
 
 import os
 import subprocess
 import time
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+import dapkel_rtp
+
+# The helper exes ship inside the package; this script no longer sits beside
+# them, so it finds them through the package.
+PKG_DIR = os.path.dirname(os.path.abspath(dapkel_rtp.__file__))
+SCRIPT_DIR = os.path.join(PKG_DIR, "functions", "helpers")
+try:
+    OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
+except NameError:  # interactive window: no __file__
+    OUTPUT_DIR = os.path.join(os.getcwd(), "output")
 
 # =============================================================================
 # Parameters
@@ -24,7 +37,7 @@ CLK_PERIOD = 5e-9
 exp_time = 0e-6
 exposure_time = round(exp_time / CLK_PERIOD)
 
-nframes = 10_000  # frames per acquisition (up to ~1.1 million)
+nframes = 10_000  # frames per acquisition (at most 1 024 000)
 nacq = 10
 
 chip_debug = 0
@@ -50,10 +63,10 @@ chip_config = (
 )
 
 nbits = 17 * (32 * 32) - 1
-folder = os.path.join(SCRIPT_DIR, "test_DCR_python")
+folder = os.path.join(OUTPUT_DIR, "test_DCR_python")
 folder_exe = folder + os.sep   # exe does string concat, needs trailing backslash
 filename = "data"
-program_file = os.path.normpath(os.path.join(SCRIPT_DIR, "../../params/camera/programs", "program_S3C.txt"))
+program_file = os.path.join(PKG_DIR, "params", "camera", "programs", "program_S3C.txt")
 
 # Derive tag from program filename: "program_S0C.txt" → "S0C"
 program_tag = os.path.splitext(os.path.basename(program_file))[0].replace(

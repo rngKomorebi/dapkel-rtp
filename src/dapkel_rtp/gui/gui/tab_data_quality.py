@@ -352,10 +352,17 @@ class DataQualityTab(QWidget):
         folder = self.folder_edit.text().strip()
         try:
             self._files = scan_bin_files(folder)
-        except NotADirectoryError as exc:
+        except OSError as exc:
+            # Not a folder, or one this user may not list (PermissionError):
+            # either way say so here, rather than let it escape the slot.
             self._files = []
             self.file_list.clear()
-            self.count_label.setText(f"⚠  {exc}")
+            message = (
+                str(exc)
+                if isinstance(exc, NotADirectoryError)
+                else f"Cannot read the folder: {exc}"
+            )
+            self.count_label.setText(f"⚠  {message}")
             self._on_selection_change(-1)
             return
         self._refill_list()
@@ -408,7 +415,7 @@ class DataQualityTab(QWidget):
         return item.data(Qt.UserRole) if item is not None else None
 
     def _on_selection_change(self, _row: int):
-        busy = self._worker is not None and self._worker.isRunning()
+        busy = self._worker is not None and not self._worker.done
         has_file = self._selected_path() is not None
         self.run_btn.setEnabled(has_file and not busy)
         self.run_btn.setToolTip(
@@ -420,7 +427,7 @@ class DataQualityTab(QWidget):
     # ------------------------------------------------------------------
 
     def _run(self):
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker is not None and not self._worker.done:
             return
         filepath = self._selected_path()
         if filepath is None:
@@ -459,7 +466,7 @@ class DataQualityTab(QWidget):
         self._worker.start()
 
     def _abort(self):
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker is not None and not self._worker.done:
             self._worker.abort()
             self.abort_btn.setEnabled(False)
             self.report_label.setText("Aborting…")

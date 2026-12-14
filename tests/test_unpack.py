@@ -76,3 +76,34 @@ def test_short_file_raises(make_bin, random_fields):
         unpack(path, 3)
     with pytest.raises(ValueError, match="fewer than"):
         unpack(path, 1, start_frame=2)
+
+
+# Worked out by hand from the MATLAB reference, src/dapkel_rtp/matlab/
+# kelpie_data_ddr3.m lines 155-187 -- not from the formula above, which copies
+# the implementation. A 14-bit field is read MSB first: bits 1-9 are the
+# photon count, bits 1-10 the coarse time, bits 11-14 the fine time. When the
+# fine time is below 4 the coarse time steps back by one, and then
+#     time_series = (time_coarse - 1) * 8 + (8 - time_fine).
+# (coarse, fine) -> (count, timestamp)
+MATLAB_CASES = [
+    ((1, 7), (0, 1)),  # the smallest valid timestamp
+    ((1, 8), (0, 0)),  # 0: not a valid timestamp (> 0 is)
+    ((1, 3), (0, -3)),  # fine < 4: coarse steps back to 0
+    ((0, 0), (0, -8)),  # an empty slot
+    ((300, 9), (150, 2391)),
+    ((512, 15), (256, 4081)),
+    ((1023, 4), (511, 8180)),  # the largest coarse time
+    ((1023, 3), (511, 8173)),  # ... and the step back at fine < 4
+]
+
+
+@pytest.mark.parametrize("coarse_fine, count_ts", MATLAB_CASES)
+def test_decode_matches_matlab_by_hand(make_bin, coarse_fine, count_ts):
+    coarse, fine = coarse_fine
+    fields = np.zeros((1, 32, 32), dtype=np.uint32)
+    fields[0, 7, 13] = (coarse << 4) | fine
+    path = make_bin(fields)
+
+    ts, counts = unpack(path, 1)
+
+    assert (counts[7, 13, 0], ts[7, 13, 0]) == count_ts

@@ -5,6 +5,12 @@ Each job picks a different SPAD program; files are named by program tag,
 so all four SxC types coexist flat in the folder.
 
 Typical use: DCR measurement — stack S0C / S1C / S2C / S3C blocks, hit Run.
+
+Everything a chain depends on beyond the job rows -- the folder, the firmware,
+the chip settings, the exe folder and the bias -- is read once when Run is
+pressed, and those controls are locked until the chain ends, so one chain
+cannot mix folders or firmware. What it shares with Single Acquisition is in
+'acquisition_common'.
 """
 
 import glob
@@ -21,6 +27,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -32,30 +39,33 @@ from PyQt5.QtWidgets import (
 from dapkel_rtp.functions.timing import CLK_PERIOD
 
 from ._paths import (
-    BITFILE_NAME,
     FIRMWARE_LONG_EXPOSURE,
     FIRMWARE_SHORT_EXPOSURE,
     functions_dir,
     programs_dir,
 )
-from .firmware_store import (
-    firmware_metadata,
-    is_custom,
-    label_of,
-    resolve_bitstream,
-    timing_of,
-)
-from .firmware_widgets import FirmwareCombo
-from .tab_acquisition import (
-    BIAS_TIP,
+from .acquisition_common import (
+    DEFAULT_CHIP_STATE,
     EXP_UI,
     FIRMWARE_TIP,
     FRAME_READOUT_US,
+    FpgaTabMixin,
     SettingsDialog,
+    chip_config_from_state,
+    existing_outputs,
+    fallback_message,
+    make_action_row,
+    make_bias_spin,
+    metadata_settings,
+    missing_bitstream_message,
+    next_free_index,
+    planned_names,
 )
+from .firmware_store import label_of, resolve_bitstream
+from .firmware_widgets import FirmwareCombo
 from .fpga_state import FPGA
 from .widgets import FRAMES_TIP_BLOCK, TimedProgressBar, make_nframes_combo
-from .worker import CLK_SHIFT, NBITS, AcquisitionWorker, PowerMgtWorker
+from .worker import AcquisitionWorker, PowerMgtWorker
 
 
 # Program categories — checked in order; first match wins
@@ -176,8 +186,9 @@ class JobBlock(QFrame):
         self.start_num_spin.setToolTip(
             "Number to start this job's filename suffix from. Leave at 1\n"
             "for a fresh run, or set to one past your last file (e.g. 535\n"
-            "if you stopped at data_S0C534.bin) to continue without\n"
-            "overwriting existing files."
+            "if you stopped at data_S0C534.bin) to continue. If any file a\n"
+            "job would write already exists, or two jobs would write the\n"
+            "same file, Run asks before overwriting and offers to renumber."
         )
         lay.addWidget(self.start_num_spin)
 
@@ -234,19 +245,23 @@ class JobBlock(QFrame):
         self.frame_label.setText(f"{frame_us:.3f} µs/frm · {total_s:.4g} s")
 
     def copy_from(self, other: "JobBlock") -> None:
-        """Take every parameter from *other*.
+        """Take every parameter from *other*, numbering on from its files.
 
         Used when appending a job: a chain is nearly always the same
         measurement repeated with one thing varied, so the previous job is a
         far better starting point than the defaults. Copies the program too —
-        changing that one combo is the usual single edit.
+        changing that one combo is the usual single edit. Start# continues
+        after the previous job's last file, so two jobs that end up with the
+        same program and prefix do not write the same file names.
         """
         self.program_combo.setCurrentIndex(other.program_combo.currentIndex())
         self.nframes_combo.setCurrentIndex(other.nframes_combo.currentIndex())
         self.exp_spin.setValue(other.exp_spin.value())
         self.nacq_spin.setValue(other.nacq_spin.value())
         self.prefix_edit.setText(other.prefix_edit.text())
-        self.start_num_spin.setValue(other.start_num_spin.value())
+        self.start_num_spin.setValue(
+            other.start_num_spin.value() + other.nacq_spin.value()
+        )
         self._refresh_frame_label()
 
     def select_program_by_tag(self, tag: str) -> bool:
@@ -274,11 +289,62 @@ class JobBlock(QFrame):
         }
 
 
+def _renumbered(folder: str, jobs: list[dict]) -> list[dict]:
+    """Jobs moved, where needed, to the next numbers free on disk and in the chain."""
+    taken: set[str] = set()
+    out = []
+    present = {
+        n.casefold()
+        for n in existing_outputs(
+            folder,
+            [
+                name
+                for jp in jobs
+                for name in planned_names(
+                    jp["prefix"], jp["program_tag"], jp["start_index"], jp["nacq"]
+                )
+            ],
+        )
+    }
+    for jp in jobs:
+        names = planned_names(
+            jp["prefix"], jp["program_tag"], jp["start_index"], jp["nacq"]
+        )
+        if any(n.casefold() in taken or n.casefold() in present for n in names):
+            start = next_free_index(
+                folder, jp["prefix"], jp["program_tag"], taken
+            )
+            jp = {**jp, "start_index": start}
+            names = planned_names(jp["prefix"], jp["program_tag"], start, jp["nacq"])
+        taken.update(n.casefold() for n in names)
+        out.append(jp)
+    return out
+
+
+def _chain_clashes(folder: str, jobs: list[dict]) -> list[str]:
+    """Files the chain would write over: on disk, or already written by an earlier job."""
+    clashes = []
+    seen: set[str] = set()
+    all_names = []
+    for i, jp in enumerate(jobs, 1):
+        for name in planned_names(
+            jp["prefix"], jp["program_tag"], jp["start_index"], jp["nacq"]
+        ):
+            all_names.append(name)
+            if name.casefold() in seen:
+                clashes.append(f"{name}  (written by an earlier job, then job {i})")
+            seen.add(name.casefold())
+    clashes.extend(existing_outputs(folder, all_names))
+    return clashes
+
+
 # ---------------------------------------------------------------------------
 # Chain Acquisition tab
 # ---------------------------------------------------------------------------
 
-class ChainAcquisitionTab(QWidget):
+class ChainAcquisitionTab(FpgaTabMixin, QWidget):
+    HW_NAME = "Chain Acquisition"
+
     def __init__(self):
         super().__init__()
         self._worker: AcquisitionWorker | None = None
@@ -286,23 +352,15 @@ class ChainAcquisitionTab(QWidget):
         # What is loaded on the FPGA is shared state, not this tab's (see
         # fpga_state). Only the in-flight request is local.
         self._pwr_mgt_pending_state: tuple[str, str] | None = None
-        self._chip_state: dict = {
-            "chip_debug": False,
-            "chip_timing": True,
-            "clk_shift": False,
-            "chip_artif_rdout": False,
-            "single_shot_noise": False,
-            "memory_select0": False,
-            "memory_select1": False,
-            "debug_last_row": False,
-            "external_frame_trigger": False,
-        }
+        self._chip_state: dict = dict(DEFAULT_CHIP_STATE)
         self._exe_dir = functions_dir()
         self._programs: list = []          # [(display_name, full_path), …]
         self._job_blocks: list[JobBlock] = []
         self._pending_jobs: list[dict] = []
         self._total_jobs = 0
         self._completed_jobs = 0
+        # Everything a running chain reads besides its jobs, fixed at Run.
+        self._chain: dict | None = None
         self._build_ui()
         self._load_programs()
         self._init_default_job()
@@ -325,12 +383,12 @@ class ChainAcquisitionTab(QWidget):
             "Folder for all job outputs — files named by program tag…"
         )
         self.folder_edit.setMinimumHeight(32)
-        browse_btn = QPushButton("Browse…")
-        browse_btn.setFixedWidth(90)
-        browse_btn.setFixedHeight(32)
-        browse_btn.clicked.connect(self._browse_folder)
+        self.browse_btn = QPushButton("Browse…")
+        self.browse_btn.setFixedWidth(90)
+        self.browse_btn.setFixedHeight(32)
+        self.browse_btn.clicked.connect(self._browse_folder)
         out_lay.addWidget(self.folder_edit)
-        out_lay.addWidget(browse_btn)
+        out_lay.addWidget(self.browse_btn)
         root.addWidget(out_grp)
 
         # ---- Firmware / bias row ----
@@ -348,14 +406,7 @@ class ChainAcquisitionTab(QWidget):
 
         rig_row.addSpacing(16)
         rig_row.addWidget(QLabel("Bias:"))
-        self.bias_spin = QDoubleSpinBox()
-        self.bias_spin.setRange(0.0, 100.0)
-        self.bias_spin.setDecimals(2)
-        self.bias_spin.setValue(22.0)
-        self.bias_spin.setSuffix(" V")
-        self.bias_spin.setSpecialValueText("")  # 0 shows blank → null on record
-        self.bias_spin.setFixedWidth(90)
-        self.bias_spin.setToolTip(BIAS_TIP)
+        self.bias_spin = make_bias_spin()
         rig_row.addWidget(self.bias_spin)
 
         rig_row.addStretch()
@@ -368,10 +419,10 @@ class ChainAcquisitionTab(QWidget):
         settings_row = QHBoxLayout()
         settings_row.addWidget(QLabel("Jobs  (run top to bottom):"))
         settings_row.addStretch()
-        settings_btn = QPushButton("⚙  Settings")
-        settings_btn.setFixedWidth(120)
-        settings_btn.clicked.connect(self._open_settings)
-        settings_row.addWidget(settings_btn)
+        self.settings_btn = QPushButton("⚙  Settings")
+        self.settings_btn.setFixedWidth(120)
+        self.settings_btn.clicked.connect(self._open_settings)
+        settings_row.addWidget(self.settings_btn)
         root.addLayout(settings_row)
 
         # ---- Scrollable job list ----
@@ -398,32 +449,12 @@ class ChainAcquisitionTab(QWidget):
         root.addLayout(add_row)
 
         # ---- Power Mgt / Run / Abort ----
-        btn_row = QHBoxLayout()
-
-        self.pwr_btn = QPushButton("⚡  Power Mgt")
-        self.pwr_btn.setObjectName("pwr_btn")
-        self.pwr_btn.setFixedHeight(46)
-        self.pwr_btn.setFixedWidth(150)
-        self.pwr_btn.setToolTip("Initialise FPGA via Kelpie_v2_pwr_mgt.exe")
+        btn_row, self.pwr_btn, self.run_btn, self.abort_btn = make_action_row(
+            "▶   Run Chain", "Run Power Mgt first to activate"
+        )
         self.pwr_btn.clicked.connect(self._run_pwr_mgt)
-
-        self.run_btn = QPushButton("▶   Run Chain")
-        self.run_btn.setObjectName("run_btn")
-        self.run_btn.setFixedHeight(46)
-        self.run_btn.setEnabled(False)
-        self.run_btn.setToolTip("Run Power Mgt first to activate")
         self.run_btn.clicked.connect(self._run_chain)
-
-        self.abort_btn = QPushButton("■   Abort")
-        self.abort_btn.setObjectName("abort_btn")
-        self.abort_btn.setFixedHeight(46)
-        self.abort_btn.setFixedWidth(130)
-        self.abort_btn.setEnabled(False)
         self.abort_btn.clicked.connect(self._abort)
-
-        btn_row.addWidget(self.pwr_btn)
-        btn_row.addWidget(self.run_btn)
-        btn_row.addWidget(self.abort_btn)
         root.addLayout(btn_row)
 
         # ---- Progress ----
@@ -461,6 +492,7 @@ class ChainAcquisitionTab(QWidget):
         )
         self.firmware_combo.firmwareChanged.connect(self._on_firmware_change)
         FPGA.changed.connect(self._on_fpga_changed)
+        FPGA.busy_changed.connect(self._on_busy_changed)
 
     def _on_add_job_clicked(self):
         previous = self._job_blocks[-1] if self._job_blocks else None
@@ -500,6 +532,7 @@ class ChainAcquisitionTab(QWidget):
         if block in self._job_blocks:
             self._job_blocks.remove(block)
         self._renumber_jobs()
+        self._refresh_readiness()
 
     # ------------------------------------------------------------------
     # Dialogs / folder
@@ -518,50 +551,14 @@ class ChainAcquisitionTab(QWidget):
             self._exe_dir = dlg.exe_dir()
 
     # ------------------------------------------------------------------
-    # Power management
+    # Firmware and readiness
     # ------------------------------------------------------------------
 
-    def _firmware(self) -> str:
-        """The selected firmware key -- which bitstream (see firmware_store)."""
-        return self.firmware_combo.key()
+    def _ready_program(self) -> str | None:
+        return self._job_blocks[0].program_combo.currentData() if self._job_blocks else None
 
-    def _timing(self) -> str:
-        """The timing model the selected firmware follows."""
-        return timing_of(self._firmware()) or FIRMWARE_SHORT_EXPOSURE
-
-    def _on_fpga_changed(self):
-        """Another tab reprogrammed the FPGA: stop claiming it is ready.
-
-        Deliberately does not reprogram — see the same handler on the single
-        acquisition tab.
-        """
-        self._refresh_fpga_label()
-        busy = (self._worker is not None and self._worker.isRunning()) or (
-            self._pwr_worker is not None and self._pwr_worker.isRunning()
-        )
-        if busy or not self._job_blocks:
-            return
-        ready = FPGA.loaded == (
-            self._job_blocks[0].program_combo.currentData(),
-            self._firmware(),
-        )
-        self.run_btn.setEnabled(ready)
-        self.run_btn.setToolTip(
-            ""
-            if ready
-            else "The FPGA was reprogrammed on another tab — run Power Mgt "
-            "again before acquiring."
-        )
-
-    def _refresh_fpga_label(self):
-        """Say what is actually loaded, not what is selected."""
-        if FPGA.loaded is None:
-            self.fpga_label.setText("FPGA: not programmed this session")
-            return
-        program, firmware = FPGA.loaded
-        self.fpga_label.setText(
-            f"FPGA: {label_of(firmware)} · {os.path.basename(program)}"
-        )
+    def _report_busy(self, owner):
+        self._log(f"{owner} is using the camera — stop it there first.")
 
     def _on_firmware_change(self, _key: str = ""):
         """Re-label every job's shutter box, then reprogram the FPGA."""
@@ -589,20 +586,35 @@ class ChainAcquisitionTab(QWidget):
         automatically as needed by the chain executor (see _start_next_job)."""
         if not self._job_blocks or self._job_blocks[0] is not block:
             return
-        if self._worker is not None and self._worker.isRunning():
-            return  # chain actively running; ignore
-        if self._pwr_worker is not None and self._pwr_worker.isRunning():
-            return  # a Power Mgt run is already in flight
+        if self._busy():
+            return  # a chain or a Power Mgt run is in flight
+        if FPGA.busy_for(self.HW_NAME) is not None:
+            self._refresh_readiness()
+            return  # another tab is using the camera; do not reprogram it
 
         program_path = block.program_combo.currentData()
         if program_path is None:
             return  # category header, not a real selection
 
         if (program_path, self._firmware()) == FPGA.loaded:
-            self.run_btn.setEnabled(True)
-            self.run_btn.setToolTip("")
+            self._refresh_readiness()
         else:
             self._run_pwr_mgt()
+
+    def _set_controls_enabled(self, enabled: bool):
+        """The controls that must not move while this tab drives the camera."""
+        for w in (
+            self.pwr_btn,
+            self._jobs_container,
+            self._add_btn,
+            self.firmware_combo,
+            self.folder_edit,
+            self.browse_btn,
+            self.settings_btn,
+        ):
+            w.setEnabled(enabled)
+        if not enabled:
+            self.run_btn.setEnabled(False)
 
     def _run_pwr_mgt(self):
         if not self._job_blocks:
@@ -617,23 +629,16 @@ class ChainAcquisitionTab(QWidget):
         name = label_of(firmware)
         cwd, bitfile, _, fell_back = resolve_bitstream(firmware)
         if bitfile is None:
-            self._log(self._missing_bitstream_message(firmware, cwd))
+            self._log(missing_bitstream_message(firmware, cwd))
+            return
+        if not self._claim():
             return
 
-        self.pwr_btn.setEnabled(False)
-        self.run_btn.setEnabled(False)
-        self._jobs_container.setEnabled(False)
-        self._add_btn.setEnabled(False)
-        self.firmware_combo.setEnabled(False)
+        self._set_controls_enabled(False)
         self.log_edit.clear()
         self._log(f"--- Power management initialisation ({name}) ---")
         if fell_back:
-            self._log(
-                f"  ! no bitstream at params/camera/{firmware}/bitfile/"
-                f"{BITFILE_NAME} — falling back to the legacy one. The "
-                "firmware in metadata.json is then your selection, not an "
-                "observation."
-            )
+            self._log(fallback_message(firmware))
         self._log(f"  bitstream: {bitfile}")
 
         self._pwr_mgt_pending_state = (program_path, firmware)
@@ -642,38 +647,30 @@ class ChainAcquisitionTab(QWidget):
         self._pwr_worker.finished.connect(self._on_pwr_finished)
         self._pwr_worker.start()
 
-    @staticmethod
-    def _missing_bitstream_message(firmware: str, cwd: str) -> str:
-        folder = os.path.join(cwd, "bitfile")
-        if is_custom(firmware):
-            return (
-                f"ERROR: the custom firmware {label_of(firmware)} has no "
-                f"{BITFILE_NAME} in {folder}. Add it again."
-            )
-        return (
-            f"ERROR: no {BITFILE_NAME} for {firmware}, and none in the "
-            f"legacy folder either. Put one in {folder}."
-        )
-
     def _on_pwr_finished(self, success: bool, msg: str):
-        self.pwr_btn.setEnabled(True)
-        self._jobs_container.setEnabled(True)
-        self._add_btn.setEnabled(True)
-        self.firmware_combo.setEnabled(True)
         if success:
             FPGA.set_loaded(*self._pwr_mgt_pending_state)
-            self._refresh_fpga_label()
-            if self._job_blocks:
-                self._on_job_program_change(self._job_blocks[0])
+        else:
+            FPGA.clear()  # what a failed Power Mgt left loaded is unknown
         self._log(("✓ " if success else "✗ ") + msg)
         self._log("-" * 60)
+        self._set_controls_enabled(True)
+        self._release()
+        self._refresh_readiness()
 
     # ------------------------------------------------------------------
     # Chain execution
     # ------------------------------------------------------------------
 
     def _run_chain(self):
-        folder = self.folder_edit.text()
+        folder = os.path.abspath(self.folder_edit.text().strip())
+        if self._firmware_missing():
+            self._log(
+                f"ERROR: the firmware {label_of(self._firmware())} is no longer "
+                "in the firmware folder. Choose another one."
+            )
+            self._refresh_readiness()
+            return
         try:
             os.makedirs(folder, exist_ok=True)
         except OSError as exc:
@@ -692,6 +689,30 @@ class ChainAcquisitionTab(QWidget):
             self._log("ERROR: No jobs configured.")
             return
 
+        clashes = _chain_clashes(folder, job_params)
+        if clashes:
+            answer = self._ask_chain_renumber(clashes)
+            if answer is None:
+                self._log("Not started: files would be overwritten.")
+                return
+            if answer == "renumber":
+                job_params = _renumbered(folder, job_params)
+                for block, jp in zip(self._job_blocks, job_params, strict=True):
+                    block.start_num_spin.setValue(jp["start_index"])
+
+        if not self._claim():
+            return
+
+        firmware = self._firmware()
+        self._chain = {
+            "folder": folder,
+            "firmware": firmware,
+            "timing": self._timing(),
+            "chip_state": dict(self._chip_state),
+            "chip_config": chip_config_from_state(self._chip_state),
+            "exe_dir": self._exe_dir,
+            "bias": self.bias_spin.value(),
+        }
         self._pending_jobs = job_params
         self._total_jobs = len(job_params)
         self._completed_jobs = 0
@@ -700,60 +721,41 @@ class ChainAcquisitionTab(QWidget):
         # One clock for the whole chain: the estimate spans every job left,
         # which is the number the user waiting on the chain wants.
         self.chain_bar.begin(f"Job 1/{self._total_jobs}")
-        self.pwr_btn.setEnabled(False)
-        self.run_btn.setEnabled(False)
-        self._add_btn.setEnabled(False)
-        self._jobs_container.setEnabled(False)
+        self._set_controls_enabled(False)
         self.abort_btn.setEnabled(True)
         self.log_edit.clear()
         self._log(f"Chain: {self._total_jobs} jobs  →  {folder}")
         self._log("=" * 60)
         self._start_next_job()
 
-    def _metadata_settings(self, program_path: str) -> dict:
-        """The half of a job's record only this tab knows.
-
-        The worker fills in everything it passed to the exe, so nothing here
-        can disagree with what was actually run. See 'functions.metadata'.
-        """
-        bias = self.bias_spin.value()
-        loaded = FPGA.loaded
-        return {
-            "program_file": program_path,
-            **firmware_metadata(
-                self._firmware(), loaded[1] if loaded is not None else None
-            ),
-            "chip_config_bits": dict(self._chip_state),
-            "bias_voltage_v": bias if bias > 0 else None,
-            "power_management": {
-                "ran": loaded is not None,
-                "program_file": (
-                    os.path.basename(loaded[0]) if loaded is not None else None
-                ),
-                "firmware_version": (
-                    timing_of(loaded[1]) if loaded is not None else None
-                ),
-                "firmware_name": (
-                    label_of(loaded[1]) if loaded is not None else None
-                ),
-                "clk_shift": CLK_SHIFT,
-                "nbits": NBITS,
-            },
-        }
-
-    def _chip_config_int(self) -> int:
-        s = self._chip_state
-        return (
-            int(s["external_frame_trigger"]) << 8
-            | int(s["debug_last_row"]) << 7
-            | int(s["memory_select1"]) << 6
-            | int(s["memory_select0"]) << 5
-            | int(s["single_shot_noise"]) << 4
-            # bit 3 reserved/unused
-            | int(s["chip_artif_rdout"]) << 2
-            | int(s["chip_timing"]) << 1
-            | int(s["chip_debug"])
+    def _ask_chain_renumber(self, clashes: list[str]):
+        """'renumber', 'overwrite' or None (cancel) when files would clash."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Files would be overwritten")
+        box.setText(
+            f"{len(clashes)} file(s) this chain would write already exist, or "
+            "are written by two of its jobs. Overwritten files are lost, and "
+            "the exe does not shorten an existing file, so a shorter new file "
+            "would also keep old frames at its end."
         )
+        box.setDetailedText(
+            "\n".join(clashes[:12])
+            + (f"\n… and {len(clashes) - 12} more" if len(clashes) > 12 else "")
+        )
+        renumber = box.addButton(
+            "Renumber the jobs that clash", QMessageBox.AcceptRole
+        )
+        overwrite = box.addButton("Overwrite", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(renumber)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked is renumber:
+            return "renumber"
+        if clicked is overwrite:
+            return "overwrite"
+        return None
 
     def _start_next_job(self):
         """Peek at the next queued job; reprogram the FPGA first if it
@@ -766,11 +768,11 @@ class ChainAcquisitionTab(QWidget):
             return
 
         jp = self._pending_jobs[0]
-        firmware = self._firmware()
+        firmware = self._chain["firmware"]
         if (jp["program_path"], firmware) != FPGA.loaded:
             cwd, bitfile, _, _ = resolve_bitstream(firmware)
             if bitfile is None:
-                self._log(self._missing_bitstream_message(firmware, cwd))
+                self._log(missing_bitstream_message(firmware, cwd))
                 self._on_chain_done(False)
                 return
             self._log(
@@ -779,7 +781,7 @@ class ChainAcquisitionTab(QWidget):
             )
             self._pwr_mgt_pending_state = (jp["program_path"], firmware)
             self._pwr_worker = PowerMgtWorker(
-                self._exe_dir, jp["program_path"], cwd
+                self._chain["exe_dir"], jp["program_path"], cwd
             )
             self._pwr_worker.log.connect(self._log)
             self._pwr_worker.finished.connect(self._on_chain_pwr_mgt_finished)
@@ -790,26 +792,34 @@ class ChainAcquisitionTab(QWidget):
 
     def _on_chain_pwr_mgt_finished(self, success: bool, msg: str):
         self._log(("✓ " if success else "✗ ") + msg)
+        # Recorded first, whatever happens next: an abort during the
+        # reprogram does not undo it, and the other tabs must know what the
+        # FPGA now holds.
+        if success:
+            FPGA.set_loaded(*self._pwr_mgt_pending_state)
+        else:
+            FPGA.clear()
+        self._refresh_fpga_label()
         if not self._pending_jobs:
-            return  # aborted while this reprogram was in flight
+            # Aborted while this reprogram was in flight.
+            self._on_chain_done(False)
+            return
         if not success:
             self._on_chain_done(False)
             return
-        FPGA.set_loaded(*self._pwr_mgt_pending_state)
-        self._refresh_fpga_label()
         self._run_current_job()
 
     def _run_current_job(self):
         jp = self._pending_jobs.pop(0)
+        c = self._chain
         job_num = self._completed_jobs + 1
-        chip_config = self._chip_config_int()
         exposure_time = round(jp["exp_time_us"] * 1e-6 / CLK_PERIOD)
 
         last_index = jp["start_index"] + jp["nacq"] - 1
-        firmware = label_of(self._firmware())
+        firmware = label_of(c["firmware"])
         frame_us = (
             jp["exp_time_us"] + FRAME_READOUT_US
-            if self._timing() == FIRMWARE_LONG_EXPOSURE
+            if c["timing"] == FIRMWARE_LONG_EXPOSURE
             else FRAME_READOUT_US
         )
         self._log(
@@ -824,19 +834,21 @@ class ChainAcquisitionTab(QWidget):
         )
 
         params = {
-            "exe_dir": self._exe_dir,
-            "chip_config": chip_config,
+            "exe_dir": c["exe_dir"],
+            "chip_config": c["chip_config"],
             "exposure_time": exposure_time,
             "nframes": jp["nframes"],
             "nacq": jp["nacq"],
-            "folder": self.folder_edit.text(),
+            "folder": c["folder"],
             "filename": jp["prefix"],
             "program_tag": jp["program_tag"],
             "start_index": jp["start_index"],
             # One record per job, not per chain: each job has its own program,
             # frame count and shutter time, so one record for the whole chain
             # could not describe any of them.
-            "metadata": self._metadata_settings(jp["program_path"]),
+            "metadata": metadata_settings(
+                c["firmware"], c["chip_state"], c["bias"], jp["program_path"]
+            ),
         }
 
         tag = jp["program_tag"]
@@ -862,10 +874,8 @@ class ChainAcquisitionTab(QWidget):
         self._start_next_job()
 
     def _on_chain_done(self, success: bool):
-        self.pwr_btn.setEnabled(True)
-        self.run_btn.setEnabled(True)
-        self._add_btn.setEnabled(True)
-        self._jobs_container.setEnabled(True)
+        self._pending_jobs.clear()
+        self._chain = None
         self.abort_btn.setEnabled(False)
         self._log("=" * 60)
         if success:
@@ -879,10 +889,13 @@ class ChainAcquisitionTab(QWidget):
             self._log(
                 f"✗ Chain aborted after {self._completed_jobs}/{self._total_jobs} jobs."
             )
+        self._set_controls_enabled(True)
+        self._release()
+        self._refresh_readiness()
 
     def _abort(self):
         self._pending_jobs.clear()
-        if self._worker and self._worker.isRunning():
+        if self._worker is not None and not self._worker.done:
             self._worker.abort()
         self._log("Abort requested…")
 

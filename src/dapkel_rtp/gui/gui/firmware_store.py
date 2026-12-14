@@ -59,7 +59,15 @@ CUSTOM_PREFIX = "custom:"
 MANIFEST_NAME = "firmware.json"
 
 # A name becomes a folder name and a key, so keep it to what is safe as both.
-_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# No trailing '.': Windows drops it from a folder name, so 'fw.' would be
+# stored as 'fw' and the key would no longer find its own folder.
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?<!\.)$")
+
+# Device names Windows will not create as a folder, with or without an
+# extension ('nul', 'COM1', 'aux.bit').
+_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{dev}{i}" for dev in ("COM", "LPT") for i in range(1, 10)
+}
 
 # Every Xilinx .bit starts with this 13-byte preamble (a 9-byte field of
 # 0F F0 pairs, then the length of the next field). Not proof of a good
@@ -126,8 +134,16 @@ def is_custom(key: str | None) -> bool:
 
 
 def valid_name(name: str) -> bool:
-    """A name usable as a folder and a key: letters, digits, '.', '_', '-'."""
-    return bool(_NAME_RE.match(name or "")) and name not in FIRMWARE_VERSIONS
+    """A name usable as a folder and a key: letters, digits, '.', '_', '-'.
+
+    Not a shipped firmware's name in any case, not a Windows device name,
+    and not ending in '.'.
+    """
+    if not _NAME_RE.match(name or ""):
+        return False
+    if name.casefold() in {v.casefold() for v in FIRMWARE_VERSIONS}:
+        return False
+    return name.split(".")[0].upper() not in _RESERVED
 
 
 def suggest_name(path: str) -> str:
@@ -136,8 +152,8 @@ def suggest_name(path: str) -> str:
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:64]
     if not name or not name[0].isalnum():
         name = "custom_" + name if name else "custom"
-    if name in FIRMWARE_VERSIONS:
-        name = name + "_custom"
+    if not valid_name(name):
+        name = (name + "_custom")[-64:].lstrip("._-") or "custom"
     return name
 
 
@@ -202,14 +218,41 @@ def list_custom() -> list[CustomFirmware]:
     return found
 
 
+def _existing_folder(name: str) -> str | None:
+    """The store folder that *name* refers to, as spelled on disk, or None.
+
+    Matched without regard to case, the way Windows matches folder names: a
+    firmware added as 'MyFW' is the same folder whether asked for as 'MyFW'
+    or 'myfw', and must be found -- and named -- as 'MyFW' either way, or the
+    in-use check compares the wrong key and lets a selected firmware be
+    replaced.
+    """
+    root = custom_firmware_dir()
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return None
+    wanted = name.casefold()
+    for entry in entries:
+        path = os.path.join(root, entry)
+        if entry.casefold() == wanted and os.path.isdir(path):
+            return path
+    return None
+
+
 def get_custom(key: str) -> CustomFirmware | None:
-    """The added firmware behind *key*, or None if it is not (or no longer) there."""
+    """The added firmware behind *key*, or None if it is not (or no longer) there.
+
+    Case-insensitive: the result carries the name as stored, so its 'key'
+    may differ in case from the one asked for.
+    """
     if not is_custom(key):
         return None
     name = key[len(CUSTOM_PREFIX):]
     if not valid_name(name):
         return None
-    return _read(os.path.join(custom_firmware_dir(), name))
+    folder = _existing_folder(name)
+    return _read(folder) if folder is not None else None
 
 
 def all_keys() -> list[str]:
@@ -242,7 +285,8 @@ def add_custom(
         Which timing model the bitstream follows: 'short_exposure' (fixed
         9 µs frame) or 'long_exposure' (shutter + 9 µs).
     replace : bool
-        Overwrite a firmware of the same name. Otherwise that raises.
+        Overwrite a firmware of the same name (compared without regard to
+        case, as Windows compares folder names). Otherwise that raises.
 
     Raises
     ------
@@ -250,12 +294,16 @@ def add_custom(
         Bad name or timing, or *source* is not a file.
     FileExistsError
         *name* is taken and *replace* is False.
+    OSError
+        The copy failed. A firmware being replaced is left as it was, and a
+        new one leaves no folder behind.
     """
     if not valid_name(name):
         raise ValueError(
             f"{name!r} cannot be a firmware name: use letters, digits, '.', "
-            "'_' and '-', start with a letter or digit, at most 64 characters, "
-            "and not short_exposure or long_exposure."
+            "'_' and '-', start with a letter or digit, end with a letter, "
+            "digit, '_' or '-', at most 64 characters, not short_exposure or "
+            "long_exposure, and not a Windows device name such as CON or NUL."
         )
     if timing not in FIRMWARE_VERSIONS:
         raise ValueError(
@@ -265,27 +313,50 @@ def add_custom(
     if not os.path.isfile(source):
         raise ValueError(f"not a file: {source}")
 
-    folder = os.path.join(custom_firmware_dir(), name)
-    if os.path.exists(folder) and not replace:
-        raise FileExistsError(f"a firmware called {name!r} already exists")
+    existing = _existing_folder(name)
+    if existing is not None and _read(existing) is not None and not replace:
+        raise FileExistsError(
+            f"a firmware called {os.path.basename(existing)!r} already exists"
+        )
+    # An existing folder keeps its spelling; one that holds no complete
+    # firmware (a copy that failed half-way) is reused rather than left to
+    # block the name while being invisible in the app.
+    folder = existing or os.path.join(custom_firmware_dir(), name)
+    created = existing is None
+    name = os.path.basename(folder)
 
     bit_dir = os.path.join(folder, "bitfile")
-    os.makedirs(bit_dir, exist_ok=True)
     target = os.path.join(bit_dir, BITFILE_NAME)
-    shutil.copyfile(source, target)
-    manifest = {
-        "name": name,
-        "timing": timing,
-        "source_file": os.path.abspath(source),
-        "added_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(
-            timespec="seconds"
-        ),
-        "sha256": _sha256(target),
-    }
-    with open(os.path.join(folder, MANIFEST_NAME), "w", encoding="utf-8") as fh:
-        json.dump(manifest, fh, indent=2)
+    manifest_path = os.path.join(folder, MANIFEST_NAME)
+    try:
+        os.makedirs(bit_dir, exist_ok=True)
+        # Copied beside the target and moved over it only once complete, and
+        # the manifest likewise, so a failure never leaves a new .bit under
+        # the old manifest (or a half-copied one under any manifest).
+        shutil.copyfile(source, target + ".tmp")
+        manifest = {
+            "name": name,
+            "timing": timing,
+            "source_file": os.path.abspath(source),
+            "added_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(
+                timespec="seconds"
+            ),
+            "sha256": _sha256(target + ".tmp"),
+        }
+        with open(manifest_path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2)
+        os.replace(target + ".tmp", target)
+        os.replace(manifest_path + ".tmp", manifest_path)
+    except OSError:
+        for leftover in (target + ".tmp", manifest_path + ".tmp"):
+            if os.path.exists(leftover):
+                os.remove(leftover)
+        if created and os.path.isdir(folder):
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
     fw = _read(folder)
-    assert fw is not None  # just written
+    if fw is None:  # just written; only a concurrent deletion gets here
+        raise OSError(f"the firmware written to {folder} could not be read back")
     return fw
 
 

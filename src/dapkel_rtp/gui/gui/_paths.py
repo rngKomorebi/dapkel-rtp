@@ -66,12 +66,23 @@ _MASKS_MIGRATED = ".migrated"
 def legacy_masks_dirs() -> list[str]:
     """Where masks were saved before they moved to 'user_data_dir'.
 
-    A 'masks' folder beside the exe when frozen; dapkel_rtp/params/masks/ when
-    run from source.
+    A 'masks' folder beside the exe when frozen. From source the old place was
+    dapkel_rtp/params/masks/, which now holds the masks that ship with the app
+    ('preset_masks_dir') -- offered by Load mask… directly, so nothing there
+    needs copying.
     """
     if getattr(sys, "frozen", False):
         return [os.path.join(os.path.dirname(sys.executable), "masks")]
-    return [os.path.join(_base(), "params", "masks")]
+    return []
+
+
+def preset_masks_dir() -> str:
+    """dapkel_rtp/params/masks/ — masks that ship with the app, read-only.
+
+    Load mask… lists these beside the user's own ('masks_dir'); a mask the
+    user saves under the same name takes its place in that list.
+    """
+    return os.path.join(_base(), "params", "masks")
 
 
 def _migrate_masks(folder: str) -> None:

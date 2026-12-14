@@ -151,8 +151,9 @@ class AddFirmwareDialog(QDialog):
             ""
             if ok
             else "Use letters, digits, '.', '_' and '-', starting with a letter "
-            "or digit (at most 64 characters), and not short_exposure or "
-            "long_exposure."
+            "or digit and not ending with '.' (at most 64 characters). Not "
+            "short_exposure or long_exposure, and not a name Windows keeps "
+            "for devices (CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9)."
         )
         self._buttons.button(QDialogButtonBox.Ok).setEnabled(ok)
 
@@ -289,12 +290,16 @@ class FirmwareCombo(QComboBox):
         while dialog.exec_() == QDialog.Accepted:
             name, timing = dialog.name(), dialog.timing()
             replace = False
-            if store.get_custom(store.CUSTOM_PREFIX + name) is not None:
-                if self._in_use(store.CUSTOM_PREFIX + name):
+            # Found without regard to case, like the folder it lives in, and
+            # checked by the key it is stored under: 'myfw' typed over a
+            # selected 'MyFW' must be caught as in use.
+            same = store.get_custom(store.CUSTOM_PREFIX + name)
+            if same is not None:
+                if self._in_use(same.key):
                     QMessageBox.information(
                         self,
                         "Add custom firmware",
-                        f"A firmware called {name} already exists and is "
+                        f"A firmware called {same.name} already exists and is "
                         "selected in a Firmware box. Choose another name, or "
                         "select a different firmware in every tab first.",
                     )
@@ -302,7 +307,7 @@ class FirmwareCombo(QComboBox):
                 answer = QMessageBox.question(
                     self,
                     "Add custom firmware",
-                    f"A firmware called {name} already exists. Replace it?",
+                    f"A firmware called {same.name} already exists. Replace it?",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )

@@ -211,8 +211,8 @@ runs Power Mgt, which loads the new program onto the FPGA.</td></tr>
 are offered: 8192, doubling up to 524&nbsp;288, then 1&nbsp;024&nbsp;000, the
 most one acquisition can take. Each option shows in brackets the size of the
 file it writes, in whole MB (1&nbsp;MB = 1&nbsp;000&nbsp;000 bytes): 17, 34, 67,
-134, 268, 537, 1074 and 2097&nbsp;MB. Windows Explorer shows the same files about
-5&ndash;7&nbsp;% smaller, because its &ldquo;MB&rdquo; is 1&nbsp;048&nbsp;576
+134, 268, 537, 1074 and 2097&nbsp;MB. Windows Explorer shows the same files
+4.6&nbsp;% smaller, because its &ldquo;MB&rdquo; is 1&nbsp;048&nbsp;576
 bytes. Defaults to 16&nbsp;384 (34&nbsp;MB).</td></tr>
 <tr><td>#Acq</td><td>How many files to write, 1 to 100&nbsp;000. Defaults to
 10.</td></tr>
@@ -228,8 +228,12 @@ it is the open time X, up to 1&nbsp;s, and the frame lasts X +
 <code>data</code> with ORT gives <code>data_ORT1.bin</code>,
 <code>data_ORT2.bin</code>, &hellip;</td></tr>
 <tr><td>Start#</td><td>Number of the first file, default 1. To continue an
-interrupted run without overwriting, set it to one past the last file
-written.</td></tr>
+interrupted run, set it to one past the last file written. If any file the run
+would write is already in the output folder, Run asks before going ahead: it
+offers to number from the first free number instead, to overwrite the files,
+or to cancel. Overwriting loses the old files, and because
+<code>Kelpie_v2.exe</code> does not shorten an existing file, a new file
+shorter than the old one would also keep the old run's frames at its end.</td></tr>
 <tr><td>&#9881; Settings</td><td>Opens this tab's chip configuration: tick
 boxes for chip_debug, chip_timing (ticked by default), clk_shift,
 chip_artif_rdout, single_shot_noise, memory_select0, memory_select1,
@@ -256,19 +260,26 @@ blank rather than record a guess.</td></tr>
 <tr><td><i>FPGA:</i> label</td><td>What is actually loaded on the FPGA, which
 is not always what is selected. All tabs share one FPGA, so if Chain
 Acquisition or Live View loads a different program, this tab greys out Run
-until you press Power Mgt.</td></tr>
+until you press Power Mgt. While another tab is using the camera (running Power
+Mgt, an acquisition, a chain or the live view), this tab's Power Mgt and Run are
+greyed out, and changing the program or firmware here does not reprogram the
+FPGA; their tooltips name the tab that has the camera.</td></tr>
 <tr><td>&#9889; Power Mgt</td><td>Runs <code>Kelpie_v2_pwr_mgt.exe</code>,
 which loads the selected program and firmware onto the FPGA. It runs on its
 own when either one changes. Press it by hand after another tab has
 reprogrammed the FPGA. The log shows &#10003; when it succeeds.</td></tr>
 <tr><td>&#9654; Run Acquisition</td><td>Starts the run. Greyed out until the
-FPGA holds the selected program and firmware; its tooltip says why. The
-progress bar counts files and estimates the time left.</td></tr>
+FPGA holds the selected program and firmware, while another tab is using the
+camera, and when the selected firmware is a custom one whose folder has been
+deleted; its tooltip says which. The progress bar counts files and estimates
+the time left.</td></tr>
 <tr><td>&#9632; Abort</td><td>Stops <b>before the next file</b>. The file
 being written is finished, and the run is recorded as <i>aborted</i>.</td></tr>
 </table>
-<p>While a run is going, the Program and Firmware boxes are locked. The log
-lists the exact file names that will be written before the run starts.</p>
+<p>While a run or a Power Mgt is going, the Program and Firmware boxes, the
+Output Folder and its Browse button, and Settings are locked, so the run's
+record always describes what was actually run. The log lists the exact file
+names that will be written before the run starts.</p>
 """,
     ),
     (
@@ -312,8 +323,13 @@ separate settings.</td></tr>
 <tr><td><i>FPGA:</i> label</td><td>What is actually loaded on the FPGA, which
 is not always what is selected. All tabs share one FPGA, so if Single
 Acquisition or Live View loads a different program, this tab greys out Run
-Chain until you press Power Mgt.</td></tr>
+Chain until you press Power Mgt. While another tab is using the camera (running
+Power Mgt, an acquisition or the live view), this tab's Power Mgt and Run Chain
+are greyed out, and their tooltips name the tab that has the camera.</td></tr>
 </table>
+<p>Everything above is read once, when Run Chain is pressed, and locked until
+the chain ends: the folder, the firmware, the chip settings and the bias stay
+the same for every job, even if the chain runs for hours.</p>
 <h3>Each job row</h3>
 <table>
 <tr><th>Control</th><th>What it does</th></tr>
@@ -325,8 +341,8 @@ them.</td></tr>
 are offered: 8192, doubling up to 524&nbsp;288, then 1&nbsp;024&nbsp;000, the
 most one acquisition can take. Each option shows in brackets the size of the
 file it writes, in whole MB (1&nbsp;MB = 1&nbsp;000&nbsp;000 bytes): 17, 34, 67,
-134, 268, 537, 1074 and 2097&nbsp;MB. Windows Explorer shows the same files about
-5&ndash;7&nbsp;% smaller, because its &ldquo;MB&rdquo; is 1&nbsp;048&nbsp;576
+134, 268, 537, 1074 and 2097&nbsp;MB. Windows Explorer shows the same files
+4.6&nbsp;% smaller, because its &ldquo;MB&rdquo; is 1&nbsp;048&nbsp;576
 bytes. Defaults to 16&nbsp;384 (34&nbsp;MB).</td></tr>
 <tr><td>Shutter / Shutter X</td><td>This job's shutter time in &micro;s; 0.2
 means 200&nbsp;ns. Under <code>short_exposure</code> the box reads
@@ -342,9 +358,15 @@ Defaults to 10.</td></tr>
 <code>&lt;prefix&gt;_&lt;tag&gt;&lt;number&gt;.bin</code>, so the default
 <code>data</code> with ORT gives <code>data_ORT1.bin</code>,
 <code>data_ORT2.bin</code>, &hellip;</td></tr>
-<tr><td>Start#</td><td>Number of this job's first file, default 1. To continue
-an interrupted job without overwriting, set it to one past the last file
-written.</td></tr>
+<tr><td>Start#</td><td>Number of this job's first file, default 1. A job added
+with <b>+ Add Job</b> copies the job above it and numbers on from that job's
+last file, so the two do not write the same file names. To continue an
+interrupted job, set it to one past the last file written. If any file a job
+would write is already in the output folder, or two jobs would write the same
+file, Run Chain asks before going ahead: it offers to renumber the jobs that
+clash, to overwrite, or to cancel. Overwriting loses the old files, and because
+<code>Kelpie_v2.exe</code> does not shorten an existing file, a new file
+shorter than the old one would also keep the old run's frames at its end.</td></tr>
 <tr><td>&times;</td><td>Removes the job.</td></tr>
 </table>
 <p><b>+ Add Job</b> appends a job that copies every setting of the last one,
@@ -361,7 +383,10 @@ reprogrammed the FPGA. The log shows &#10003; when it succeeds.</td></tr>
 until the FPGA holds job #1's program and the selected firmware; its tooltip
 says why.</td></tr>
 <tr><td>&#9632; Abort</td><td>Cancels the remaining jobs and stops the current
-one <b>before its next file</b>. The file being written is finished.</td></tr>
+one <b>before its next file</b>. The file being written is finished. Pressed
+while the FPGA is being reprogrammed between two jobs, it lets that reprogram
+finish, records the program now loaded so the other tabs know it, and ends the
+chain.</td></tr>
 </table>
 <h3>Running</h3>
 <ul>
@@ -370,7 +395,8 @@ that job needs a different program. The log shows each reprogram.</li>
 <li>The progress bar spans the whole chain, so its time estimate covers every
 job left.</li>
 <li>If any job fails, the chain stops there.</li>
-<li>The job list cannot be edited while the chain runs.</li>
+<li>The job list, the Output Folder, Firmware and Settings cannot be edited
+while the chain runs.</li>
 </ul>
 """,
     ),
@@ -389,7 +415,11 @@ piles up. Keep that folder apart from your data.</p>
 <tr><th>Control</th><th>What it does</th></tr>
 <tr><td>Mode</td><td><b>32&times;32</b>: the selected program only.
 <b>64&times;64</b>: cycles S0C &rarr; S1C &rarr; S2C &rarr; S3C, reprogramming
-the FPGA before each, and interleaves the four into the full array. This is
+the FPGA before each, and interleaves the four into the full array. Each 2&times;2
+macropixel of the sensor holds one SPAD from each quadrant, numbered clockwise:
+S0 top left, S1 top right, S2 bottom right, S3 bottom left. So on the map, S0
+is in the even rows and even columns, S1 in even rows and odd columns, S2 in
+odd rows and odd columns, and S3 in odd rows and even columns. This mode is
 slower, needs all four program files, and leaves the FPGA in an unknown state
 for the other tabs.</td></tr>
 <tr><td>Output Folder</td><td>Where <code>live.bin</code> is written.
@@ -404,11 +434,13 @@ FPGA.</td></tr>
 <tr><td>Firmware</td><td>Which FPGA bitstream to load.
 <code>short_exposure</code>: every frame is a fixed 9&nbsp;&micro;s.
 <code>long_exposure</code>: every frame is the shutter time plus
-9&nbsp;&micro;s of readout. The frame length is what the rate is divided by.
-On this tab, changing the firmware does <b>not</b> run Power Mgt by itself:
-press Power Mgt afterwards. If the shutter is above the new firmware's limit,
-it is lowered to fit and the status line says so. For a custom firmware the
-rate is divided by the frame length of the timing it was added with. <b>Add custom firmware&hellip;</b> at the bottom of the list adds another bitstream (a <code>.bit</code> file, for example an external-APD build): you give it a name and say whether it follows short_exposure or long_exposure timing, which decides what the Shutter box means. The app keeps its own copy in your user folder, <code>%LOCALAPPDATA%&#92;DAPKEL&#92;dapkel-rtp&#92;firmware</code>, so the firmware stays in this list after a restart and with a newer exe, even if the original file is moved or deleted, and nothing is added next to the exe. The shipped bitstreams are not changed. <b>Remove custom firmware&hellip;</b> deletes that copy; a firmware that is selected in any Firmware box cannot be removed. <b>Open firmware folder&hellip;</b> shows the folder in Explorer.</td></tr>
+9&nbsp;&micro;s of readout. The firmware decides what the rate is divided
+by: the open shutter time under <code>short_exposure</code>, the whole
+frame under <code>long_exposure</code> (the <i>live time</i> label beside the
+Shutter box shows it). In 32&times;32 mode, changing the firmware runs Power
+Mgt by itself, as changing the program does. If the shutter is above the new
+firmware's limit, it is lowered to fit and the status line says so. A custom
+firmware follows the timing it was added with. <b>Add custom firmware&hellip;</b> at the bottom of the list adds another bitstream (a <code>.bit</code> file, for example an external-APD build): you give it a name and say whether it follows short_exposure or long_exposure timing, which decides what the Shutter box means. The app keeps its own copy in your user folder, <code>%LOCALAPPDATA%&#92;DAPKEL&#92;dapkel-rtp&#92;firmware</code>, so the firmware stays in this list after a restart and with a newer exe, even if the original file is moved or deleted, and nothing is added next to the exe. The shipped bitstreams are not changed. <b>Remove custom firmware&hellip;</b> deletes that copy; a firmware that is selected in any Firmware box cannot be removed. <b>Open firmware folder&hellip;</b> shows the folder in Explorer.</td></tr>
 <tr><td>Frames/acq</td><td>Frames per acquisition (per quadrant in
 64&times;64), from 1 to 1&nbsp;024&nbsp;000 in any step; the arrows step by
 100. Defaults to 1000. More frames give a smoother, more precise map but a
@@ -419,8 +451,14 @@ slower refresh. The rate does not change.</td></tr>
 9&nbsp;&micro;s frame, from 0 to 9&nbsp;&micro;s. Under
 <code>long_exposure</code> it reads <i>Shutter X</i>: it is the open time X,
 up to 1&nbsp;s, and the frame lasts X + 9&nbsp;&micro;s.</td></tr>
-<tr><td><i>frame label</i></td><td>The frame length the rate divides
-by.</td></tr>
+<tr><td><i>live time</i> label</td><td>What the rate on the map is divided
+by, per frame: the time a pixel could see a photon. Under
+<code>short_exposure</code> that is the open shutter time, for example
+<i>live 0.200 &micro;s of 9 &micro;s frame</i>; the rest of the 9&nbsp;&micro;s
+frame is readout, which sees no photons. Under <code>long_exposure</code> the
+whole frame is live, shutter + 9&nbsp;&micro;s. With the shutter at 0 under
+short_exposure the live time is not known, and the map shows counts instead of
+a rate.</td></tr>
 <tr><td>&#9881; Settings</td><td>Opens this tab's chip configuration: tick
 boxes for chip_debug, chip_timing (ticked by default), clk_shift,
 chip_artif_rdout, single_shot_noise, memory_select0, memory_select1,
@@ -432,33 +470,47 @@ so leave it off unless a trigger is connected. The other tabs keep their own
 separate settings.</td></tr>
 <tr><td>&#9889; Power Mgt</td><td>Runs <code>Kelpie_v2_pwr_mgt.exe</code>,
 which loads the selected program and firmware onto the FPGA. In 32&times;32
-mode it runs on its own when the program changes. Press it by hand after
-changing the firmware, and whenever you come back from a tab that loaded a
-different program: Live View does not notice that on its own. It is
-greyed out in 64&times;64 mode, which loads its own programs.</td></tr>
+mode it runs on its own when the program or the firmware changes. All tabs
+share one FPGA, and this tab follows what is loaded on it: if another tab
+loads a different program, Start is greyed out until you press Power Mgt here.
+It is greyed out in 64&times;64 mode, which loads its own programs, and while
+another tab is using the camera.</td></tr>
 <tr><td>&#9654; Start Live View</td><td>Starts the preview loop. In
-32&times;32 mode it is greyed out until Power Mgt has loaded the selected
-program. In 64&times;64 mode it is always available.</td></tr>
-<tr><td>&#9632; Stop</td><td>Ends the preview once the acquisition in
-progress finishes.</td></tr>
-<tr><td><i>n masked</i></td><td>How many pixels of the map in view are
-masked. It sits beside the plot toolbar.</td></tr>
-<tr><td>Edit mask&hellip;</td><td>Opens the pixel mask in a window of its own,
-which can stay open beside the map while the preview runs. See <i>Masking hot
-pixels</i> below.</td></tr>
-<tr><td>Reset mask</td><td>Unmasks every pixel of the map in view.</td></tr>
-<tr><td>Save mask&hellip;</td><td>Saves the mask of the map in view under a
-daughterboard and motherboard. See <i>Saving and loading a mask</i>
-below.</td></tr>
-<tr><td>Load mask&hellip;</td><td>Replaces the mask of the map in view with
-one saved earlier.</td></tr>
+32&times;32 mode it is greyed out until the FPGA holds the selected program and
+firmware. In 64&times;64 mode it is available unless another tab is using the
+camera (running Power Mgt, an acquisition or a chain); its tooltip names that
+tab.</td></tr>
+<tr><td>&#9632; Stop</td><td>Ends the preview. The acquisition in progress
+finishes first; turning it into a map stops at once.</td></tr>
+<tr><td><i>n masked</i></td><td>How many pixels of the current mode's mask
+(32&times;32 or 64&times;64) are masked. It sits beside the plot
+toolbar.</td></tr>
+<tr><td>Edit mask&hellip;</td><td>Opens the mask of the current mode in a
+window of its own, which can stay open beside the map while the preview runs.
+The window lists the masked pixels as <i>row r, col c</i>; type pixels into
+its box as <code>row,col</code> entries separated by semicolons, such as
+<code>5,12; 30,0-3</code>, and click Mask or Unmask.</td></tr>
+<tr><td>Reset mask</td><td>Unmasks every pixel of the current mode's
+mask.</td></tr>
+<tr><td>Save mask&hellip;</td><td>Saves the current mode's mask to a file named
+after a daughterboard and a motherboard, such as <code>D0_M0.json</code>, in
+your own masks folder. The file keeps the other mode's mask if it has
+one.</td></tr>
+<tr><td>Load mask&hellip;</td><td>Replaces the current mode's mask with one
+saved earlier, or with a mask that ships with the app.</td></tr>
 </table>
 <p>You can change <b>Frames/acq</b> and <b>Shutter</b> while the preview is
-running. The change applies to the next acquisition.</p>
+running. The change applies to the next acquisition. Mode, Program,
+Firmware, the Output Folder and Settings are locked while the preview runs, and
+while Power Mgt runs, because changing them then would make the map disagree
+with what the camera is doing.</p>
 <h3>Reading the map</h3>
 <ul>
-<li>The colour bar is a <b>photon rate</b>: counts divided by frames and by
-the frame length. Count programs (<code>*C</code>) read in cps. Timestamp
+<li>The colour bar is a <b>photon rate</b>: counts divided by the number of
+frames and by the live time of each frame, as the <i>live time</i> label shows
+it (the open shutter under <code>short_exposure</code>, the whole frame under
+<code>long_exposure</code>). This is what the offline analysis divides by, so
+the two agree. Count programs (<code>*C</code>) read in cps. Timestamp
 programs read in Hz: there the map counts frames with a valid timestamp, so
 the rate tops out at one firing per frame.</li>
 <li>The colour scale spans the full measured range. Hot pixels are shown as
@@ -472,6 +524,9 @@ occupancy in the beam spot means the shutter is too long for the signal. The
 same number on a lone pixel in the dark field is a hot pixel.</li>
 <li>Frames that carry no data are dropped. If none did, the status line
 warns <i>&ldquo;no frame carried data &mdash; chip idle?&rdquo;</i></li>
+<li>In 64&times;64 mode, a quadrant whose acquisition carried no data is drawn
+blank and left out of the colour scale and of the mean, median and max, and
+the status line names it (<i>no data from S2C</i>).</li>
 <li>A failed acquisition is reported in the status line and retried; it does
 not stop the preview.</li>
 </ul>
@@ -485,7 +540,9 @@ on the map already shown, also when the preview is stopped.</p>
 <ul>
 <li><b>Ctrl+click</b> a pixel on the map to mask it. Ctrl+click it again to
 unmask it. This does nothing while the toolbar's pan or zoom tool is
-selected.</li>
+selected. If the map on screen is left from the other mode (a 64&times;64 map
+after switching to 32&times;32, say), Ctrl+click masks nothing and the status
+line says why: the mask being edited belongs to the mode now selected.</li>
 <li><b>Edit mask&hellip;</b> opens a window that lists the masked pixels as
 <i>row r, col c</i>, with the count under the list. Type pixels into the box
 at the top as <code>row,col</code> entries separated by semicolons, and click
@@ -495,8 +552,8 @@ of row 30 (<code>30,0:3</code> works too). Double-click a pixel in the list,
 or select several and click <b>Unmask selected</b>, to unmask them.
 <b>Clear all</b> unmasks every pixel of the map in view. <b>Close</b> hides
 the window and keeps the mask.</li>
-<li><b>Reset mask</b> beside the toolbar does the same as <b>Clear
-all</b>.</li>
+<li><b>Reset mask</b> beside the toolbar unmasks every pixel of the current
+mode's mask, without opening the window.</li>
 </ul>
 <p>Rows and columns are the ones on the plot's axes. 32&times;32 and
 64&times;64 mode keep separate masks, because pixel (5,&nbsp;12) is a
@@ -514,22 +571,31 @@ boards. Saving writes only the mask of the map in view and keeps the other.
 If the file already has a different mask for this map, you are asked before
 it is replaced.</li>
 <li><b>Load mask&hellip;</b> lists the saved files by name and replaces the
-mask of the map in view with the one saved for it. If the file has no mask
+mask of the map in view with the one saved for it. The list also has the masks
+that ship with the app (<code>D0_M0</code>, a 32&times;32 mask); a mask you save
+under the same name takes that one's place in the list. If the file has no mask
 for this map (for example only a 32&times;32 one while you are in
 64&times;64 mode), a message says so and the mask is left as it was.</li>
 <li>The files are kept in your own user folder, <code>%LOCALAPPDATA%&#92;DAPKEL&#92;dapkel-rtp&#92;masks</code>,
 whether you run <code>DAPKEL-RTP.exe</code> or the source code. Nothing is
 written next to the exe, so a newer exe, wherever it is saved, finds the same
 masks. The tooltip on Save mask&hellip; shows the folder. The first time the
-app starts with this folder, it copies in any masks saved where earlier
-versions kept them (a <code>masks</code> folder next to the exe, or
-<code>src/dapkel_rtp/params/masks/</code> from source); the old files are left
-where they were, and a file already in the new folder is never
-replaced.</li>
+app starts with this folder, it copies in any masks an earlier exe saved in a
+<code>masks</code> folder next to itself; the old files are left where they
+were, and a file already in the new folder is never replaced. The masks that
+ship with the app are read from inside it and never copied.</li>
 <li>The file is plain JSON and can be edited by hand: each pixel is one
 <code>[row, col]</code> line under <code>"32x32"</code> or
-<code>"64x64"</code>. A pixel outside the map stops the file loading, with a
-message naming it.</li>
+<code>"64x64"</code>, two whole numbers. A pixel outside the map, or an entry
+that is not two whole numbers (<code>"12"</code>, <code>[1.5, 2]</code>),
+stops the file loading, with a message naming it, rather than masking some
+other pixel.</li>
+<li>Versions up to 0.6.0 placed the S2 and S3 quadrants of the 64&times;64
+map in each other's cells, so the 64&times;64 masks they saved name the
+neighbouring cell in every odd row. Their 64&times;64 masks are moved to the
+SPADs they meant when they are loaded, and a file is marked
+<code>"layout": "clockwise"</code> when it is saved, so this happens only
+once. 32&times;32 masks were never affected.</li>
 </ul>
 <h3>Zooming and panning</h3>
 <ul>
@@ -634,9 +700,11 @@ size and whether the grid is shown.</li>
 Hover shades and button fills follow the colours they belong to, so changing
 the window, button, accent or warning colour keeps them matching.</li>
 <li>Every change applies at once, to the window and to plots already drawn,
-so you can keep Preferences open beside the plot. Choosing a preset clears
-your individual changes. <b>Reset to defaults</b> goes back to Deep
-Space.</li>
+so you can keep Preferences open beside the plot. Choosing a different preset
+clears your individual changes. Choosing the preset already in use does
+nothing from the View menu; in Preferences it asks before going back to that
+preset's own colours. <b>Reset to defaults</b> asks, then goes back to Deep
+Space and the shipped font sizes.</li>
 <li>Settings are saved per Windows user.</li>
 </ul>
 """,
@@ -650,9 +718,19 @@ Space.</li>
 <tr><td>Run is greyed out</td><td>The FPGA does not hold the selected program
 and firmware. Press Power Mgt, or wait for the automatic one, and check the
 log for &#10003;. The tooltip on Run says why it is disabled.</td></tr>
-<tr><td>&ldquo;The FPGA was reprogrammed on another tab&rdquo;</td><td>Another
+<tr><td>&ldquo;The FPGA does not hold this program and firmware&rdquo;</td><td>Another
 tab (often Live View's 64&times;64 mode) loaded a different program. Press
 Power Mgt again.</td></tr>
+<tr><td>Power Mgt and Run are greyed out, &ldquo;&hellip; is using the
+camera&rdquo;</td><td>Another tab is running Power Mgt, an acquisition, a chain
+or the live view. Only one tab drives the camera at a time, so that no tab
+reprograms the FPGA in the middle of another tab's run. Stop it there, or wait
+for it to finish; the buttons come back by themselves.</td></tr>
+<tr><td>Run is greyed out: &ldquo;the firmware &hellip; is no longer in the
+firmware folder&rdquo;</td><td>The selected custom firmware's folder was moved or
+deleted while it was selected. Choose another firmware, or add the
+<code>.bit</code> again. Until then nothing runs with it, so no run is recorded
+with a frame length the app can no longer know.</td></tr>
 <tr><td><code>Kelpie_v2.exe not found</code></td><td>Point &#9881; Settings
 &rarr; <i>Kelpie_v2.exe Directory</i> at the folder that holds it.</td></tr>
 <tr><td>Firmware shows <i>[bitstream missing]</i></td><td>Put
@@ -665,7 +743,8 @@ inside <code>%LOCALAPPDATA%&#92;DAPKEL&#92;dapkel-rtp&#92;firmware</code> was mo
 the <code>.bit</code> again. The list is per Windows user: someone logged in
 as a different user has their own, and adds the firmware themselves.</td></tr>
 <tr><td>A run stopped part-way</td><td>Set <b>Start#</b> to one past the last
-file written and run again. Nothing is overwritten.</td></tr>
+file written and run again. If you leave it, Run notices the existing files and
+offers the next free number before anything is overwritten.</td></tr>
 <tr><td>Live View: &ldquo;no frame carried data&rdquo;</td><td>The chip
 produced nothing. Check power and bias, the chip bits (for example
 external_frame_trigger waiting for pulses that never come), and that Power Mgt
@@ -673,8 +752,24 @@ succeeded.</td></tr>
 <tr><td>Data Quality says <b>n/a</b></td><td>Count (<code>*C</code>) files
 carry no timing; check a <code>*T</code> acquisition. If the file name has no
 tag, set Program to Timestamp.</td></tr>
+<tr><td>Adding a custom firmware says the name exists, under different
+capitals</td><td>Windows does not tell <code>MyFW</code> and <code>myfw</code>
+apart, so they are the same firmware. Replace it (if it is not selected in any
+Firmware box), or choose another name. Names may not end in <code>.</code> or
+be a name Windows keeps for devices (CON, PRN, AUX, NUL, COM1&ndash;COM9,
+LPT1&ndash;LPT9).</td></tr>
+<tr><td>Closing the window asks whether to stop</td><td>Something is still
+running. <b>Yes</b> stops it: an acquisition finishes the file it is writing
+if it can within a few seconds, otherwise the exe is stopped and that last file
+may be incomplete; the run is recorded as <i>aborted</i>. <b>No</b> keeps the
+window open and the run going.</td></tr>
+<tr><td>A window titled &ldquo;unexpected error&rdquo; appears</td><td>Something
+went wrong that the app did not expect. It keeps running, but the action that
+failed may not have finished. <b>Show Details</b> has the full error; copy it
+into a bug report.</td></tr>
 <tr><td>Text too small or too large</td><td>Preferences &rarr; Interface
-&rarr; Font size.</td></tr>
+&rarr; Font size. On a screen set to 150&nbsp;% or 200&nbsp;% in Windows'
+display settings, the app scales itself to match.</td></tr>
 </table>
 """,
     ),
