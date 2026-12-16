@@ -173,13 +173,7 @@ def test_remove_deletes_the_copy_only(root, bitfile):
 # --- the Firmware box ---
 
 
-@pytest.fixture(scope="session")
-def qapp():
-    # Session-wide: a QApplication that is garbage-collected mid-run takes the
-    # module-level QObjects (FIRMWARE_LIST, FPGA) with it, and later tests
-    # then find them deleted.
-    QtWidgets = pytest.importorskip("PyQt5.QtWidgets")
-    return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+# 'qapp' comes from conftest.py.
 
 
 def test_combo_lists_added_firmware_and_keeps_selection(qapp, root, bitfile):
@@ -207,3 +201,114 @@ def test_combo_lists_added_firmware_and_keeps_selection(qapp, root, bitfile):
     combo.select_key(fw.key)
     assert combo.key() == fw.key
     assert combo.currentData() == fw.key
+
+
+# --- names that Windows treats as the same folder, or will not create ---
+
+
+def test_names_differing_only_in_case_are_one_firmware(root, bitfile):
+    store.add_custom(str(bitfile), "MyFW", FIRMWARE_LONG_EXPOSURE)
+
+    # Found by either spelling, and always under the spelling it was stored
+    # with -- the key the Firmware boxes hold and the in-use check compares.
+    same = store.get_custom("custom:myfw")
+    assert same is not None and same.key == "custom:MyFW"
+    assert store.timing_of("custom:myfw") == FIRMWARE_LONG_EXPOSURE
+
+    with pytest.raises(FileExistsError, match="MyFW"):
+        store.add_custom(str(bitfile), "myfw", FIRMWARE_SHORT_EXPOSURE)
+
+    fw = store.add_custom(str(bitfile), "myfw", FIRMWARE_SHORT_EXPOSURE, replace=True)
+    assert fw.key == "custom:MyFW"
+    assert [f.key for f in store.list_custom()] == ["custom:MyFW"]
+
+
+@pytest.mark.parametrize(
+    "name", ["fw.", "CON", "nul", "COM1", "lpt9", "aux.bit", "Short_Exposure"]
+)
+def test_names_windows_would_mangle_are_refused(root, bitfile, name):
+    assert not store.valid_name(name)
+    with pytest.raises(ValueError):
+        store.add_custom(str(bitfile), name, FIRMWARE_SHORT_EXPOSURE)
+
+
+def test_a_half_written_folder_does_not_block_its_name(root, bitfile):
+    # A first add that failed after creating the folder: no manifest, no .bit.
+    (root / "external_APD" / "bitfile").mkdir(parents=True)
+    assert store.list_custom() == []
+
+    fw = store.add_custom(str(bitfile), "external_APD", FIRMWARE_SHORT_EXPOSURE)
+    assert store.list_custom() == [fw]
+
+
+def test_a_failed_copy_leaves_no_new_folder(root, bitfile, monkeypatch):
+    def disk_full(src, dst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store.shutil, "copyfile", disk_full)
+    with pytest.raises(OSError):
+        store.add_custom(str(bitfile), "external_APD", FIRMWARE_SHORT_EXPOSURE)
+    assert not (root / "external_APD").exists()
+
+
+def test_a_failed_replace_keeps_the_old_firmware_whole(root, bitfile, monkeypatch):
+    old = store.add_custom(str(bitfile), "external_APD", FIRMWARE_LONG_EXPOSURE)
+    old_bit = open(old.bitfile, "rb").read()
+
+    def disk_full(src, dst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store.shutil, "copyfile", disk_full)
+    with pytest.raises(OSError):
+        store.add_custom(
+            str(bitfile), "external_APD", FIRMWARE_SHORT_EXPOSURE, replace=True
+        )
+    (fw,) = store.list_custom()
+    assert fw.timing == FIRMWARE_LONG_EXPOSURE  # the old manifest
+    assert open(fw.bitfile, "rb").read() == old_bit
+    assert not list((root / "external_APD").rglob("*.tmp"))
+
+
+def test_remove_refuses_a_folder_outside_the_store(root, bitfile, tmp_path, monkeypatch):
+    outside = tmp_path / "elsewhere"
+    (outside / "bitfile").mkdir(parents=True)
+    fake = store.CustomFirmware(
+        name="x", timing=FIRMWARE_SHORT_EXPOSURE, folder=str(outside)
+    )
+    root.mkdir()
+    monkeypatch.setattr(store, "get_custom", lambda key: fake)
+
+    with pytest.raises(ValueError, match="refusing"):
+        store.remove_custom("custom:x")
+    assert outside.exists()
+
+
+def test_an_unreadable_file_is_not_a_bitstream(tmp_path):
+    # A folder named like a .bit: opening it fails, which must read as "no".
+    folder = tmp_path / "trap.bit"
+    folder.mkdir()
+    assert not store.looks_like_bitstream(str(folder))
+
+
+def test_list_is_sorted_ignoring_case(root, bitfile):
+    for name in ("beta", "Alpha", "charlie"):
+        store.add_custom(str(bitfile), name, FIRMWARE_SHORT_EXPOSURE)
+    assert [fw.name for fw in store.list_custom()] == ["Alpha", "beta", "charlie"]
+
+
+def test_shipped_firmware_without_its_bitstream_says_it_fell_back(monkeypatch, tmp_path):
+    legacy = tmp_path / "camera"
+    monkeypatch.setattr(store, "firmware_bitfile", lambda key: None)
+    monkeypatch.setattr(
+        store,
+        "resolve_pwr_mgt_cwd",
+        lambda key: (str(legacy), str(legacy / "bitfile" / BITFILE_NAME)),
+    )
+
+    bits = store.resolve_bitstream(FIRMWARE_SHORT_EXPOSURE)
+
+    assert bits.fell_back is True
+    assert bits.source == store.LEGACY_SOURCE
+    meta = store.firmware_metadata(FIRMWARE_SHORT_EXPOSURE, None)
+    assert meta["firmware_bitfile_source"] == store.LEGACY_SOURCE
+    assert meta["firmware_programmed_this_session"] is False

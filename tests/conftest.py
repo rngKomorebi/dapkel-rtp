@@ -5,7 +5,9 @@ builds one here, from 14-bit pixel fields it chose, so a decode can be checked
 against what was written rather than against another decode.
 """
 
+import atexit
 import os
+import shutil
 import tempfile
 
 # Before anything imports Qt: the GUI tests build real widgets, and CI runners
@@ -14,13 +16,35 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Masks and custom firmware live in the user's own folder under LOCALAPPDATA
 # ('_paths.user_data_dir'). Building the window touches it, so point it at a
-# throwaway folder: a test run must not write into the real profile.
-os.environ["LOCALAPPDATA"] = tempfile.mkdtemp(prefix="dapkel-rtp-tests-")
+# throwaway folder: a test run must not write into the real profile. Removed
+# when the run ends, so runs do not pile folders up in %TEMP%.
+_SCRATCH = tempfile.mkdtemp(prefix="dapkel-rtp-tests-")
+atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
+os.environ["LOCALAPPDATA"] = _SCRATCH
 
-import numpy as np
-import pytest
+# The theme's settings go through QSettings -- on Windows, the registry under
+# HKCU\Software\DAPKEL\dapkel-rtp. Building the window reads them (so a test
+# would depend on the developer's saved theme) and changing a preference
+# writes them. Every QSettings is sent to an INI file in the scratch folder
+# instead, before any module of the app is imported.
+from PyQt5 import QtCore  # noqa: E402
 
-from dapkel_rtp.functions.hitmap import BYTES_PER_FRAME
+_RealQSettings = QtCore.QSettings
+
+
+class _ScratchSettings(_RealQSettings):
+    def __init__(self, *args, **kwargs):
+        super().__init__(
+            os.path.join(_SCRATCH, "qsettings.ini"), _RealQSettings.IniFormat
+        )
+
+
+QtCore.QSettings = _ScratchSettings
+
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+
+from dapkel_rtp.functions.hitmap import BYTES_PER_FRAME  # noqa: E402
 
 
 def encode_frames(fields: np.ndarray) -> bytes:
@@ -85,3 +109,16 @@ def random_fields(rng):
 def dead_frame():
     """One frame of all-zero bytes - a slot the run never wrote."""
     return bytes(BYTES_PER_FRAME)
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    """One QApplication for the whole run.
+
+    Session-wide: a QApplication garbage-collected mid-run takes the
+    module-level QObjects (FIRMWARE_LIST, FPGA) with it, and later tests then
+    find them deleted.
+    """
+    from PyQt5 import QtWidgets
+
+    return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])

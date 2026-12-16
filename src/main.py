@@ -15,6 +15,7 @@ the program files/bitfile/helper exes that plain --onefile can't discover):
 
 import os
 import sys
+import traceback
 
 # Ensure the src/ directory is on the path so `dapkel_rtp` is importable
 # when running from the repo root or from a bundled exe.
@@ -26,11 +27,13 @@ except NameError:
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from PyQt5.QtWidgets import QApplication
+import matplotlib
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from dapkel_rtp.gui.app_icon import app_icon, claim_taskbar_identity
 from dapkel_rtp.gui.gui.main_window import MainWindow
-from dapkel_rtp.gui.gui.style import apply_mpl_theme, apply_qss
+from dapkel_rtp.gui.gui.style import apply_mpl_theme, apply_qss, mpl_rc
 from dapkel_rtp.gui.title_bar import install_dark_title_bars
 
 
@@ -43,6 +46,73 @@ from dapkel_rtp.gui.title_bar import install_dark_title_bars
 # globals keep both alive until something replaces them.
 _APP = None
 _WINDOW = None
+
+# matplotlib's settings as they were before the first run put the app's theme
+# into them, restored when the window closes (see _restore_rc).
+_RC_BEFORE = None
+
+# The exception hook that was in place before ours, so ours can hand on to it.
+_PREVIOUS_HOOK = None
+
+
+def _enable_high_dpi() -> None:
+    """Let Qt scale the interface on a high-DPI screen.
+
+    Must come before the QApplication exists, and only then has any effect --
+    so it is skipped on a second run in the same interpreter, where the
+    application from the first run is reused. Without it, Qt 5 draws at one
+    device pixel per pixel: at 150-200 % Windows scaling the text is half to
+    two thirds of its intended size and no font setting makes up for it.
+    """
+    if QApplication.instance() is None:
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+
+
+def _show_unhandled(exc_type, exc, tb) -> None:
+    """Report an exception nothing caught, instead of dying in silence.
+
+    With PyQt5 an exception escaping a slot calls qFatal unless an exception
+    hook has been installed: the windowed exe simply vanished, the
+    interactive window's kernel died, and a running acquisition went with
+    them. This prints the traceback as before (through the previous hook) and
+    shows it in a message box; the app keeps running.
+    """
+    if _PREVIOUS_HOOK is not None:
+        _PREVIOUS_HOOK(exc_type, exc, tb)
+    if issubclass(exc_type, KeyboardInterrupt) or QApplication.instance() is None:
+        return
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    try:
+        box = QMessageBox(_WINDOW)
+        box.setIcon(QMessageBox.Critical)
+        box.setWindowTitle("DAPKEL-RTP — unexpected error")
+        box.setText(
+            f"{exc_type.__name__}: {exc}\n\nThe app is still running, but "
+            "the action that failed may not have completed."
+        )
+        box.setDetailedText(text)
+        box.exec_()
+    except Exception:  # noqa: BLE001 - never raise from the hook itself
+        pass
+
+
+def _install_exception_hook() -> None:
+    """Install '_show_unhandled' once, however often main() is run."""
+    global _PREVIOUS_HOOK
+    if sys.excepthook is not _show_unhandled:
+        _PREVIOUS_HOOK = sys.excepthook
+        sys.excepthook = _show_unhandled
+
+
+def _restore_rc() -> None:
+    """Put matplotlib back as it was before the app themed it.
+
+    The theme is global state; without this, every figure the user draws in
+    the same kernel after closing the app came out in the app's dark theme.
+    """
+    if _RC_BEFORE is not None:
+        matplotlib.rcParams.update(_RC_BEFORE)
 
 
 def _qt_loop_already_running() -> bool:
@@ -78,8 +148,27 @@ def main():
     did on the first; the call returns when the window is closed, as it always
     has. Only a session already running a Qt loop is left to run its own.
     """
-    global _APP, _WINDOW
+    global _APP, _WINDOW, _RC_BEFORE
 
+    _install_exception_hook()
+
+    if _WINDOW is not None:
+        # Through closeEvent, so a run left over from the previous call stops
+        # its worker threads instead of being torn down underneath them. First,
+        # because closing restores matplotlib's settings -- after the new
+        # window's theme went in, that would undo it.
+        _WINDOW.close()
+        if _WINDOW.isVisible():
+            # Its close was declined (a run is going on it): keep using it
+            # rather than open a second window beside it.
+            if not _qt_loop_already_running():
+                _APP.exec_()
+            return _WINDOW
+
+    # Only the settings the theme changes, as they were before the first run:
+    # writing all of rcParams back would also re-set deprecated keys.
+    if _RC_BEFORE is None:
+        _RC_BEFORE = {key: matplotlib.rcParams[key] for key in mpl_rc()}
     # Apply the theme's matplotlib colours BEFORE any Figure is created
     apply_mpl_theme()
 
@@ -87,6 +176,7 @@ def main():
     # what tells Windows which taskbar button the process owns, and it is
     # only read once, when that button is first created.
     claim_taskbar_identity()
+    _enable_high_dpi()
 
     existing = QApplication.instance()
     _APP = existing if existing is not None else QApplication(sys.argv)
@@ -98,12 +188,8 @@ def main():
     # Before the first window is shown, so it never appears with a light bar.
     install_dark_title_bars(_APP)
 
-    if _WINDOW is not None:
-        # Through closeEvent, so a run left over from the previous call stops
-        # its worker threads instead of being torn down underneath them.
-        _WINDOW.close()
-
     _WINDOW = MainWindow()
+    _WINDOW.closed.connect(_restore_rc)
     _WINDOW.show()
 
     if not _qt_loop_already_running():
@@ -119,5 +205,8 @@ if __name__ == "__main__":
     if _smoke_report:
         from dapkel_rtp.gui.smoke import run_smoke_test
 
+        # The smoke test creates the QApplication itself, before main() runs,
+        # so the scaling has to be switched on here for it to take effect.
+        _enable_high_dpi()
         sys.exit(run_smoke_test(_smoke_report, main))
     main()

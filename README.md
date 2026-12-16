@@ -21,6 +21,11 @@ The "gui" folder hold python code for the app itself including the contents of e
 
 The "params" tab hold the programs for programming the SPADs and the bitfile data for communicating with the camera.
 
+The "scripts/legacy" folder, outside the package, keeps the stand-alone scripts
+the app grew out of (`kelpie_run.py`, `liveimaging.py`, `exposure_sweep.py`,
+`single_acquisition_reference.py`). They drive the camera directly, with settings
+that predate the app, and are kept for reference only.
+
 The standalone repo for the offline data unpacking and analysis can be found [here](https://github.com/rngKomorebi/dapkel).
 
 ## The app
@@ -54,11 +59,13 @@ src/dapkel_rtp/params/camera/short_exposure/bitfile/Kelpie_top.bit
 src/dapkel_rtp/params/camera/long_exposure/bitfile/Kelpie_top.bit
 ```
 
-Put each bitstream in its folder under that exact name. Nothing is copied or
-overwritten, so both stay intact and it is unambiguous which was loaded. Until a
-file is placed the app falls back to the legacy `params/camera/bitfile/` and says
-so in the log. Changing the selection reprograms the FPGA immediately, as
-changing the program already does.
+Both bitstreams ship in these folders under that exact name. Nothing is copied
+or overwritten, so both stay intact and it is unambiguous which was loaded. If
+one of them is missing, the app falls back to the legacy
+`params/camera/bitfile/Kelpie_top.bit` and says so in the log. The three files
+are different builds (their SHA-256 hashes differ), so a fallback loads a
+different bitstream from the one selected. Changing the selection reprograms the
+FPGA immediately, as changing the program already does.
 
 ### Every acquisition writes a `metadata.json`
 
@@ -95,9 +102,10 @@ count the Data Quality tab lists as a size, not a frame count.
 `Kelpie_v2.exe` writes this next to every acquisition and nothing in the app
 reads it. It is not a usable frame period — see `functions/timing.py` for the
 numbers. The frame length is stated from the firmware and the shutter register
-instead. The reference scripts `matlab/extract_DCR.m`, `extract_dcr.py` and
-`dcr_hitmap.py` still read it, and are wrong by a factor of `nframes`; they are
-flagged in place rather than silently corrected.
+instead. The MATLAB reference script `matlab/extract_DCR.m` still reads it, and
+is wrong by a factor of `nframes`; it is flagged in place rather than silently
+corrected. `scripts/legacy/exposure_sweep.py` reads it too, only to print it
+beside its own measurement.
 
 ### Measurement data
 
@@ -179,19 +187,39 @@ where '-e' stands for editable: any changes introduced to the package will
 instantly become a part of the package and can be used without the need
 of reinstalling the whole thing.
 
-For conda users, the new environment can be installed using the 'requirements' 
-text file directly:
+For conda users: create the environment with Python only, then install the
+dependencies and the package with pip. `requirements.txt` uses the names on
+PyPI, and conda-forge names some packages differently (PyQt5 is `pyqt` there),
+so passing the file to `conda create --file` does not work.
 ```
-conda create --name NEW_ENVIRONMENT_NAME --file /PATH/TO/requirements.txt -c conda-forge
-```
-To install the package, first, switch to the created environment:
-```
+conda create --name NEW_ENVIRONMENT_NAME python=3.11
 conda activate NEW_ENVIRONMENT_NAME
-```
-and run
-```
+pip install -r requirements.txt
 pip install -e .
 ```
+
+### Running the app
+
+From the repo root, with the environment active:
+```
+python src/main.py
+```
+or open `src/main.py` in VS Code and run it in the interactive window. It can
+be run again in the same interactive session: the previous window is closed
+first (after asking, if an acquisition is still running on it).
+
+### Building the executable
+
+The release `.exe` is built by GitHub Actions on every push to `main`, from the
+exact library versions in `requirements-build.txt`, after the tests pass. To
+build one locally on Windows:
+```
+pip install -r requirements-build.txt
+cd src
+pyinstaller --clean main.spec
+```
+The result is `src/dist/DAPKEL-RTP.exe`. Each release on GitHub also carries
+the exe's SHA-256 and the list of libraries it was built with.
 
 ## How to contribute
 
@@ -215,7 +243,10 @@ pip install -e ".[dev]"
 pytest
 ```
 GitHub Actions runs the same suite on every push and pull request, on Windows
-and Ubuntu, for every Python version from 3.10 to 3.15.
+and Ubuntu, for every Python version from 3.10 to 3.15, and again before every
+release build. The tests start no exe and write nothing outside a temporary
+folder: the app's settings, which normally live in the Windows registry, go to
+a throwaway file for the duration of the run.
 
 ## License and contact info
 

@@ -10,9 +10,9 @@ Which quantity measures occupancy depends on the Kelpie program that wrote
 the data, so there are two modes, exactly as in
 ``dapkel.functions.hitmap_analysis``:
 
-    * ``MODE_COUNT`` (``ORC`` / ``S*C`` — the ``*C`` programs): the data holds
-      per-pixel photon counts. The hitmap sums those counts over every frame,
-      and the rate is counts per second.
+    * ``MODE_COUNT`` (``ORC`` / ``S*C`` and the pair programs ``ORS0S*`` /
+      ``coincS0S*``): the data holds per-pixel photon counts. The hitmap sums
+      those counts over every frame, and the rate is counts per second.
 
     * ``MODE_TIMESTAMP`` (``ORT`` / ``S*T`` / ``C*T`` — everything else): no
       photon count is recorded. Each macropixel reports the timestamp of the
@@ -45,55 +45,43 @@ refreshes.
 
 Photon rate
 -----------
-The raw map is counts (or occupancy); a *rate* is that divided by the *live*
-time — the seconds the pixel could actually see a photon — and both modes
-divide by the same thing, as in ``dapkel.functions.hitmap_analysis``:
+The raw map is counts (or occupancy); a *rate* is that divided by the time the
+frames took, and both modes divide by the same thing:
 
     ``rate = hitmap / (frames * live_per_frame)``
 
-``live_per_frame`` is what ``dapkel`` calls ``acq_window``, resolved by mode as
-'dapkel.core.timing.resolve_live_time' does:
+``live_per_frame`` is the frame length, 'functions.timing.
+resolve_frame_acq_time' — the same number the Acquisition and Chain tabs state:
 
-    * ``short_exposure`` (dapkel's ``short_window``): the **open shutter time**.
-      Only the shutter window inside each fixed 9 µs frame is photon-sensitive;
-      the rest is readout, and normalising by it would dilute the rate by the
-      dead time — a 200 ns shutter reads 45x low.
+    * ``short_exposure``: a fixed **9 µs**, whatever the shutter does inside
+      it (readout takes the remaining ``9 µs - shutter``).
 
-    * ``long_exposure`` (dapkel's ``full_window``): the whole
-      ``shutter + 9 µs`` frame, which is live throughout.
+    * ``long_exposure``: the whole ``shutter + 9 µs`` frame.
 
-``MODE_COUNT`` reads as cps and ``MODE_TIMESTAMP`` as Hz — the latter cannot
-exceed ``1 / live_per_frame``, since at most one firing per frame is recorded,
-e.g. 5 MHz at a 200 ns shutter.
+``MODE_COUNT`` reads as cps and ``MODE_TIMESTAMP`` as Hz. The readout reports
+one timestamp per macropixel per frame, so a timestamp-mode pixel cannot read
+above ``1 / live_per_frame`` — the camera's own 111 kHz under
+``short_exposure``, however the shutter is set.
 
-That ceiling is a ceiling on the *number shown*, and it is not the same thing as
-the camera's own limit. The readout reports one timestamp per macropixel per
-frame, and under ``short_exposure`` the frame is a fixed 9 µs whatever the
-shutter does inside it (readout takes the remaining ``9 µs - shutter``), so the
-camera cannot deliver more than ``1 / 9 µs`` = 111 kHz of detections per
-macropixel however the shutter is set. The rate above is per second of *live*
-time, so it may legitimately read above 111 kHz — at a 200 ns shutter the
-detections are duty-cycled down by 200 ns / 9 µs, and 115 kHz of live-time rate
-is 2.6 kHz of wall-clock detections. The two differ by exactly that duty cycle.
+An earlier version divided by the open shutter time under ``short_exposure``
+(a per-second-of-live-time rate, as ``dapkel``'s ``acq_window``). That read up
+to ``9 µs / shutter`` above the camera's wall-clock rate — e.g. 225 kHz shown
+for a pixel firing in 90% of frames at a 4 µs shutter, where the camera can
+deliver at most 111 kHz — and disagreed with the frame length the other tabs
+state. It was dropped for the frame length.
 
 Where saturation does bite is the occupancy itself, and 'peak_occupancy' is what
 reports it: the map is linear in the light only while the busiest pixel fires in
 a small fraction of frames. Lengthening the shutter inside the fixed frame
-drives that fraction towards 1 without raising the camera's ceiling, so a long
-shutter reads a *lower* rate on a bright pixel than a short one does — the
+drives that fraction towards 1 without raising the camera's ceiling — the
 counts are censored at one per frame, and no choice of divisor undoes it.
 
-An earlier version divided by ``frame_acq_time`` (a flat 9 µs under
-``short_exposure``) on the belief that this matched ``dapkel``. It does not:
-``dapkel`` divides by ``nframes * n_files * acq_window``, so the live view read
-``shutter / 9 µs`` of the number the same data gives offline.
-
-One difference from ``dapkel`` remains, and it is deliberate: ``frames`` here
-is the number of frames that *carried data*, not the number requested. See
-"Every frame is counted" above — a pass that begins with idle frames would
-otherwise dim the whole map. ``dapkel`` divides by the requested ``nframes``,
-so on a pass with idle frames its rate is the lower of the two by that
-fraction.
+This is not the number ``dapkel``'s offline rate map shows under
+``short_exposure``: ``dapkel`` divides by ``acq_window`` (the open shutter), so
+its rate is this one times ``9 µs / shutter``. ``frames`` also differs, on
+purpose: here it is the number of frames that *carried data*, not the number
+requested. See "Every frame is counted" above — a pass that begins with idle
+frames would otherwise dim the whole map.
 
 Nothing here reads ``frame_rate_cnt.txt``. That counter was the timestamp
 mode's normalisation and it is not a frame period; see 'functions.timing' for
@@ -117,7 +105,10 @@ functions:
     * accumulate_hitmap - decode a '.bin' in chunks and reduce every frame it
     holds to a (32, 32) hitmap, using either mode.
 
-    * live_time_per_frame - live (photon-sensitive) seconds per frame for the
+    * stitch_quadrants - lay the four quadrant hitmaps of the 64x64 live view
+    onto the full sensor, using the clockwise SPAD layout (SPAD_LAYOUT).
+
+    * live_time_per_frame - seconds per frame (the frame length) for the
     rate, and its unit.
 
     * photon_rate - turn an accumulated hitmap into a rate map.
@@ -135,22 +126,44 @@ import os
 
 import numpy as np
 
-from dapkel_rtp.functions.timing import (
-    FIRMWARE_SHORT_EXPOSURE,
-    FRAME_READOUT_S,
-    resolve_frame_acq_time,
+from dapkel_rtp.functions.programs import (
+    MODE_COUNT,
+    MODE_TIMESTAMP,
+    find_tag,
+    mode_for_tag,
 )
-from dapkel_rtp.functions.unpack import unpack
-
-# Bytes per frame in a Kelpie v2 '.bin' file: 4 * 64 * 8 (see unpack()).
-BYTES_PER_FRAME = 4 * 64 * 8
+from dapkel_rtp.functions.timing import resolve_frame_acq_time
+from dapkel_rtp.functions.unpack import BYTES_PER_FRAME
 
 # 32-bit words per frame — the granularity the idle pattern repeats at.
 WORDS_PER_FRAME = BYTES_PER_FRAME // 4
 
-# The two reductions, named as in dapkel.functions.hitmap_analysis.
-MODE_COUNT = "count"
-MODE_TIMESTAMP = "timestamp"
+# MODE_COUNT / MODE_TIMESTAMP are the two reductions, named as in
+# dapkel.functions.hitmap_analysis; defined in 'functions.programs' and
+# re-exported here.
+
+# Where each quadrant program's 32x32 map lands on the 64x64 sensor: the
+# (row, col) offset of that SPAD inside its 2x2 macropixel. The SPADs are
+# indexed CLOCKWISE, not row-major:
+#
+#     S0 (0,0)   S1 (0,1)
+#     S3 (1,0)   S2 (1,1)
+#
+# so S1 is S0's horizontal neighbour, S3 its vertical one and S2 its diagonal.
+# This is dapkel's 'core.reduce.SPAD_LAYOUT', and dapkel's CHANGELOG records
+# the row-major reading (S2 at (1,0), S3 at (1,1)) as a bug that put two
+# quadrants on the wrong cells of every 64x64 map. The live view had kept it.
+# Dict order is the order the live view programs the quadrants in.
+SPAD_LAYOUT = {
+    "S0C": (0, 0),
+    "S1C": (0, 1),
+    "S2C": (1, 1),
+    "S3C": (1, 0),
+}
+
+
+class AccumulationAborted(Exception):
+    """Raised by 'accumulate_hitmap' when its ``should_abort`` returned True."""
 
 # Frames decoded per chunk. Every frame of the acquisition is counted; this
 # only bounds how many are held in memory at once (a chunk costs roughly
@@ -180,10 +193,11 @@ def mode_for_program(program: str) -> str:
     """Return the reduction mode a Kelpie program file calls for.
 
     The program tag names the readout: the ``*C`` programs (``ORC``,
-    ``S0C``..``S3C``) record photon counts, everything else (``ORT``,
-    ``S*T``, ``C*T``, the OR/coincidence programs) records first-photon
-    timestamps, where ``photon_counts`` holds coarse-timestamp bits rather
-    than counts and must not be summed (see the module docstring).
+    ``S0C``..``S3C``) and the pair programs (``ORS0S1``..``ORS0S3``,
+    ``coincS0S1``..``coincS0S3``) record photon counts; everything else
+    (``ORT``, ``S*T``, ``C*T``) records first-photon timestamps, where
+    ``photon_counts`` holds coarse-timestamp bits rather than counts and must
+    not be summed (see the module docstring and 'programs.COUNT_TAGS').
 
     Parameters
     ----------
@@ -193,11 +207,14 @@ def mode_for_program(program: str) -> str:
     Returns
     -------
     str
-        'MODE_COUNT' for a ``*C`` program, 'MODE_TIMESTAMP' otherwise.
+        'MODE_COUNT' for a counting program, 'MODE_TIMESTAMP' otherwise.
     """
-    tag = os.path.basename(program or "")
-    tag = tag.removesuffix(".txt").removeprefix("program_")
-    return MODE_COUNT if tag.upper().endswith("C") else MODE_TIMESTAMP
+    tag = find_tag(program)
+    if tag is None:
+        # Not one of the shipped programs: go by the naming convention.
+        tag = os.path.basename(program or "")
+        tag = tag.removesuffix(".txt").removeprefix("program_")
+    return mode_for_tag(tag)
 
 
 def frames_in_file(filepath: str) -> int:
@@ -398,20 +415,52 @@ def valid_frame_mask(
     return ~dead
 
 
+def _fired_lut() -> np.ndarray:
+    """For every 14-bit pixel field, whether it holds a valid timestamp.
+
+    The same arithmetic as 'unpack' -- 10-bit coarse (the field's top bits),
+    4-bit fine, the coarse step back when fine < 4, then
+    ``ts = (coarse - 1) * 8 + (8 - fine)`` -- done once for all 16 384
+    possible fields, so a chunk is tested by table lookup instead of being
+    decoded to timestamps first.
+    """
+    field = np.arange(1 << 14, dtype=np.int32)
+    coarse = field >> 4
+    fine = field & 0xF
+    coarse = coarse - (fine < 4)
+    ts = (coarse - 1) * 8 + (8 - fine)
+    return ts > 0
+
+
+_FIRED = _fired_lut()
+
+# Where the 128 pixels of a channel land on the 32x32 grid: pixel p of
+# channel c is row p // 4, column 4c + p % 4 (see 'unpack').
+_PIXEL = np.arange(128)
+_ROWS = np.broadcast_to((_PIXEL // 4)[:, None], (128, 8))
+_COLS = (_PIXEL % 4)[:, None] + (np.arange(8) * 4)[None, :]
+
+
 def accumulate_hitmap(
     filepath: str,
     nframes: int,
     mode: str = MODE_COUNT,
     chunk_frames: int = CHUNK_FRAMES,
+    should_abort=None,
 ) -> tuple[np.ndarray, int, int]:
     """Reduce every frame of a '.bin' to a (32, 32) hitmap.
 
     The live-view counterpart of 'hitmap_analysis._accumulate_hitmap': sums
     photon counts (``MODE_COUNT``) or counts frames with a valid first-photon
     timestamp (``MODE_TIMESTAMP``) over all frames the acquisition wrote,
-    skipping only the dead frames found by 'valid_frame_mask'. The file is
+    skipping only the dead frames 'valid_frame_mask' would find. The file is
     walked in chunks of ``chunk_frames`` so memory stays flat however long the
     acquisition was.
+
+    Reduced in the file's own layout -- (frame, word, channel), two pixels per
+    word -- and mapped onto the 32x32 grid once at the end, rather than decoded
+    frame by frame into (32, 32, n) arrays first. Each chunk is also read only
+    once. Same numbers as decoding with 'unpack' and summing, 4-6x faster.
 
     Parameters
     ----------
@@ -425,6 +474,10 @@ def accumulate_hitmap(
     chunk_frames : int, optional
         Frames decoded at a time. Affects memory only, never the result. The
         default is 'CHUNK_FRAMES'.
+    should_abort : callable, optional
+        Polled before each chunk. When it returns True the walk stops by
+        raising 'AccumulationAborted', so Stop does not have to wait for a long
+        file to be read to the end.
 
     Returns
     -------
@@ -436,6 +489,8 @@ def accumulate_hitmap(
     ------
     ValueError
         Raised when ``mode`` is unknown or the file holds no whole frame.
+    AccumulationAborted
+        Raised when ``should_abort`` returned True.
     """
     if mode not in (MODE_COUNT, MODE_TIMESTAMP):
         raise ValueError(
@@ -449,41 +504,98 @@ def accumulate_hitmap(
             f"{BYTES_PER_FRAME}-byte frame."
         )
 
-    need_ts = mode == MODE_TIMESTAMP
-    hitmap = np.zeros((32, 32), dtype=np.float64)
+    step = max(1, int(chunk_frames))
+    # (word, channel, half): half 0 is the pixel in bits 27..14, half 1 the
+    # pixel in bits 13..0 -- pixels 2w and 2w + 1 of the channel.
+    acc = np.zeros((64, 8, 2), dtype=np.int64)
     frames = 0
-    for start in range(0, read, max(1, int(chunk_frames))):
-        n = min(int(chunk_frames), read - start)
-        valid = valid_frame_mask(filepath, n, start_frame=start)
+    for start in range(0, read, step):
+        if should_abort is not None and should_abort():
+            raise AccumulationAborted(filepath)
+        n = min(step, read - start)
+        words = np.fromfile(
+            filepath,
+            dtype=">u4",
+            count=n * WORDS_PER_FRAME,
+            offset=start * BYTES_PER_FRAME,
+        )
+        if words.size < n * WORDS_PER_FRAME:
+            raise ValueError(
+                f"{os.path.basename(filepath)} holds {words.size * 4} bytes "
+                f"from frame {start}, fewer than the {n * BYTES_PER_FRAME} "
+                f"needed for {n} frame(s)."
+            )
+        words = words.reshape(n, 64, 8)
+        # Dead frame: every word equal to the first (see 'valid_frame_mask').
+        valid = ~(words == words[:, :1, :1]).all(axis=(1, 2))
         if not valid.any():
             continue
         frames += int(valid.sum())
-        time_series, photon_counts = unpack(
-            filepath, n, compute_time_series=need_ts, start_frame=start
-        )
-        if need_ts:
-            # Occupancy: frames with a valid first-photon timestamp. Do NOT
-            # use photon_counts here -- in a timestamp program those bits are
-            # the low bits of the coarse timestamp, not a count.
-            hitmap += (time_series[:, :, valid] > 0).sum(axis=2)
+        live = words[valid].astype(np.uint32)
+        high = (live >> 14) & 0x3FFF
+        low = live & 0x3FFF
+        if mode == MODE_TIMESTAMP:
+            # Occupancy: frames with a valid first-photon timestamp. NOT the
+            # count bits -- in a timestamp program those are the low bits of
+            # the coarse timestamp, not a count.
+            acc[:, :, 0] += _FIRED[high].sum(axis=0)
+            acc[:, :, 1] += _FIRED[low].sum(axis=0)
         else:
-            hitmap += photon_counts[:, :, valid].sum(axis=2)
+            acc[:, :, 0] += (high >> 5).sum(axis=0, dtype=np.int64)
+            acc[:, :, 1] += (low >> 5).sum(axis=0, dtype=np.int64)
+
+    # (word, channel, half) -> (pixel-in-channel, channel), pixel = 2w + half.
+    per_pixel = acc.transpose(0, 2, 1).reshape(128, 8)
+    hitmap = np.zeros((32, 32), dtype=np.float64)
+    hitmap[_ROWS, _COLS] = per_pixel
     return hitmap, frames, read
+
+
+def stitch_quadrants(
+    quad_maps: dict[str, tuple[np.ndarray, int]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lay the four quadrant hitmaps onto the 64x64 sensor.
+
+    Quadrant ``tag`` fills the cells ``[drow::2, dcol::2]``, with
+    ``(drow, dcol) = SPAD_LAYOUT[tag]`` -- one SPAD of every 2x2 macropixel.
+    Each cell also gets the frame count of the acquisition it came from, so a
+    rate can be formed per pixel from what that quadrant actually measured,
+    without scaling one quadrant to match another.
+
+    Parameters
+    ----------
+    quad_maps : dict[str, tuple[np.ndarray, int]]
+        ``{tag: ((32, 32) hitmap, frames that carried data)}`` for every tag
+        in 'SPAD_LAYOUT'.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        The (64, 64) hitmap and the (64, 64) per-pixel frame counts.
+    """
+    hitmap = np.zeros((64, 64), dtype=np.float64)
+    frames = np.zeros((64, 64), dtype=np.float64)
+    for tag, (drow, dcol) in SPAD_LAYOUT.items():
+        quad, used = quad_maps[tag]
+        hitmap[drow::2, dcol::2] = quad
+        frames[drow::2, dcol::2] = used
+    return hitmap, frames
 
 
 def live_time_per_frame(
     mode: str, firmware_version: str, open_shutter_time_s: float
 ) -> tuple[float | None, str, str]:
-    """Return (live seconds per frame, rate unit, source) for a mode.
+    """Return (seconds per frame, rate unit, source) for a mode.
 
-    The *live* time is the part of a frame a pixel can see a photon in, which
-    is what ``dapkel`` divides by (``acq_window``, see
-    'dapkel.core.timing.resolve_live_time'): the open shutter under
-    ``short_exposure``, where the rest of the fixed 9 µs frame is readout, and
-    the whole ``shutter + 9 µs`` frame under ``long_exposure``.
+    The rate divides by the frame length, 'functions.timing.
+    resolve_frame_acq_time', the same number the Acquisition and Chain tabs
+    state: a fixed 9 µs under ``short_exposure`` (the shutter opens inside it),
+    ``shutter + 9 µs`` under ``long_exposure``. The rate is therefore per
+    second of wall-clock camera time, and a timestamp-mode pixel cannot read
+    above the camera's ``1 / 9 µs`` = 111 kHz under ``short_exposure``.
 
     Both modes divide by the same thing, so the two are comparable with each
-    other and with ``dapkel``. Only the unit differs: ``MODE_COUNT`` sums
+    other and with the other tabs. Only the unit differs: ``MODE_COUNT`` sums
     photons so its rate reads as cps, ``MODE_TIMESTAMP`` records at most one
     firing per frame so its rate is a firing rate in Hz, saturating at
     ``1 / live_per_frame``.
@@ -501,35 +613,17 @@ def live_time_per_frame(
     Returns
     -------
     tuple[float | None, str, str]
-        Live seconds per frame, the rate unit, and a short human-readable
-        source. The seconds are None when there is nothing trustworthy to
-        divide by — an unknown firmware version, or a zero shutter under
-        ``short_exposure`` — and the caller then shows the counted map instead
-        of a rate.
+        Seconds per frame, the rate unit, and a short human-readable source.
+        The seconds are None for an unknown firmware version, and the caller
+        then shows the counted map instead of a rate.
     """
     unit = "cps" if mode == MODE_COUNT else "Hz"
-    shutter = float(open_shutter_time_s)
-    if firmware_version == FIRMWARE_SHORT_EXPOSURE:
-        if shutter <= 0:
-            # Register 0 still returns counts (see 'functions.timing'), so the
-            # true window is not zero -- but it is unknown, and inventing a
-            # default would put a wrong number on the screen.
-            return (
-                None,
-                unit,
-                "short_exposure: shutter is 0, live time unknown",
-            )
-        return (
-            shutter,
-            unit,
-            f"short_exposure: {shutter * 1e9:.0f} ns shutter open in a fixed "
-            f"{FRAME_READOUT_S * 1e6:.0f} µs frame",
-        )
     try:
-        frame_s, source = resolve_frame_acq_time(firmware_version, shutter)
+        frame_s, source = resolve_frame_acq_time(
+            firmware_version, float(open_shutter_time_s)
+        )
     except ValueError as exc:
         return None, "", str(exc)
-    # long_exposure: the whole frame is live, so its length is the live time.
     return frame_s, unit, source
 
 
@@ -555,7 +649,7 @@ def photon_rate(
     Returns
     -------
     np.ndarray | None
-        The rate map, or None when the live time is unknown or no frame
+        The rate map, or None when the frame length is unknown or no frame
         carried data, in which case the caller should show the raw map.
     """
     if not live_per_frame:

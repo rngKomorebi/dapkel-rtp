@@ -33,6 +33,7 @@ from dapkel_rtp.gui.gui._paths import (
     FIRMWARE_VERSIONS,
     available_firmwares,
     functions_dir,
+    preset_masks_dir,
     programs_dir,
     resolve_pwr_mgt_cwd,
 )
@@ -78,6 +79,10 @@ def bundle_problems() -> list[str]:
         problems.append(f"no bitfile for firmware: {', '.join(missing_fw)}")
     if resolve_pwr_mgt_cwd(None)[1] is None:
         problems.append("no legacy bitfile (params/camera/bitfile/Kelpie_top.bit)")
+
+    masks = preset_masks_dir()
+    if not glob.glob(os.path.join(masks, "*.json")):
+        problems.append(f"no preset pixel mask (*.json) in {masks}")
 
     for size in ICON_SIZES:
         if not icon_file(size).is_file():

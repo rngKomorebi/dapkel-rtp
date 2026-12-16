@@ -56,9 +56,10 @@ Together they separate the three candidate explanations:
         -> saturation, not a bug at all: every window is already long enough
            to register an event, so lengthening it cannot add counts.
 
-Run from the repo root:
+Run from the repo root (it used to live in dapkel_rtp/functions/tools/; it
+was moved out of the package, being a script rather than part of the app):
 
-    python -m dapkel_rtp.functions.tools.exposure_sweep
+    python scripts/legacy/exposure_sweep.py
 
 Requires the camera connected and powered -- it programs the FPGA and runs
 real acquisitions.
@@ -68,11 +69,8 @@ import os
 import subprocess
 import sys
 
-import numpy as np
-
 from dapkel_rtp.functions.hitmap import (
     BYTES_PER_FRAME,
-    MODE_COUNT,
     valid_frame_mask,
 )
 from dapkel_rtp.functions.unpack import unpack
@@ -102,7 +100,9 @@ NFRAMES = 2000
 # readout overhead must start showing an effect no matter what.
 EXPOSURE_TICKS = [0, 10, 20, 40, 100, 400, 2_000, 10_000, 40_000]
 
-OUTPUT_FOLDER = os.path.join(functions_dir(), "exposure_sweep")
+OUTPUT_FOLDER = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "output", "exposure_sweep"
+)
 
 _NBITS = 17 * (32 * 32) - 1
 _CLK_SHIFT = 2400
@@ -383,7 +383,7 @@ def _diagnose(rows: list[dict]) -> None:
 # so 50/100/200/500 ns -> 10/20/40/100 ticks exactly. The spinboxes carry 3
 # decimals of a microsecond, i.e. 1 ns of resolution, so nothing is rounded
 # away either. Checked in tab_acquisition.py, tab_chain_acquisition.py,
-# tab_live_view.py and helpers/kelpie_run.py -- all agree.
+# tab_live_view.py and scripts/legacy/kelpie_run.py -- all agree.
 #
 # Kelpie_v2.exe (disassembled): argv[2] -> atoi -> and the value goes
 # straight into

@@ -1,4 +1,24 @@
+"""Decode a Kelpie v2 '.bin' into per-pixel timestamps and photon counts.
+
+A frame is 2048 bytes: 64 rows of 32 bytes, each row holding one big-endian
+32-bit word for each of the 8 readout channels. Each word carries two 14-bit
+pixel fields, ``[9-bit count | 1 extra coarse bit | 4-bit fine time]``, and a
+channel's 128 pixels fill 32 rows x 4 columns of the 32x32 map.
+
+This file can also be imported as a module and contains the following
+functions:
+
+    * unpack - shift-and-mask decode, optionally from a given frame onwards.
+
+    * unpack_kelpie_binary_data - the bit-by-bit reference decode it must
+    match, kept for checking.
+"""
+
 import numpy as np
+
+# Bytes per frame in a Kelpie v2 '.bin': 64 rows x 8 channels x 4 bytes. The
+# one definition every other module imports.
+BYTES_PER_FRAME = 4 * 64 * 8
 
 
 def unpack(filepath, nframes, compute_time_series=True, start_frame=0):
@@ -33,12 +53,12 @@ def unpack(filepath, nframes, compute_time_series=True, start_frame=0):
         None when 'compute_time_series' is False.
     photon_counts : ndarray, shape (32, 32, nframes), float64
     """
-    n_bytes = 4 * nframes * 64 * 8
+    n_bytes = nframes * BYTES_PER_FRAME
     raw_bytes = np.fromfile(
         filepath,
         dtype=np.uint8,
         count=n_bytes,
-        offset=start_frame * 4 * 64 * 8,
+        offset=start_frame * BYTES_PER_FRAME,
     )
     if raw_bytes.size < n_bytes:
         raise ValueError(
@@ -127,7 +147,7 @@ def unpack_kelpie_binary_data(filepath, nframes):
     time_series : ndarray, shape (32, 32, nframes), float64
     photon_counts : ndarray, shape (32, 32, nframes), float64
     """
-    n_bytes = 4 * nframes * 64 * 8
+    n_bytes = nframes * BYTES_PER_FRAME
     with open(filepath, "rb") as f:
         raw_bytes = np.frombuffer(f.read(n_bytes), dtype=np.uint8)
 

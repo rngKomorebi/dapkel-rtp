@@ -18,6 +18,8 @@ from PyQt5.QtCore import QRect, Qt, QTimer
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import QComboBox, QProgressBar
 
+from dapkel_rtp.functions.hitmap import BYTES_PER_FRAME, REPLAY_BLOCK_FRAMES
+
 from .theme import current_theme
 
 # The readout hands data over in 16 MiB blocks of 8192 frames
@@ -25,7 +27,7 @@ from .theme import current_theme
 # blocks still fills the last one: the surplus slots are a byte-exact replay of
 # the slots 8192 earlier, which a naive read counts twice. Asking only for
 # multiples of the block keeps every file exactly as long as it claims to be.
-FRAME_BLOCK = 8192
+FRAME_BLOCK = REPLAY_BLOCK_FRAMES
 
 # At most 1 024 000 frames (125 blocks). The board's DDR3 is 2 GiB, which would
 # hold 1 048 576 (2 GiB / 2048 bytes per frame), but runs above 1 024 000 do
@@ -46,15 +48,12 @@ FRAMES_TIP_BLOCK = (
 )
 
 
-BYTES_PER_FRAME = 2048  # 32 x 32 pixels
-
-
 def _label(n: int) -> str:
     """Frame count with its file size: 16384 → '16 384 (34 MB)'.
 
     Thousands are grouped with a space. The size is decimal megabytes
     (10^6 bytes), rounded to whole MB; Windows Explorer counts 2^20 bytes to
-    its "MB", so it shows the same file about 5-7 % smaller.
+    its "MB", so it shows the same file 4.6 % smaller (10^6 / 2^20 = 0.954).
     """
     mb = n * BYTES_PER_FRAME / 1e6
     return f"{n:,}".replace(",", " ") + f" ({mb:.0f} MB)"

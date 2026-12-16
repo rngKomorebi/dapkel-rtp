@@ -5,6 +5,149 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-14
+
+Fixes from the code audit of 2026-12-10 (`audit/CODE-AUDIT-2026-12-10.md`,
+finding ids in brackets).
+
+### Fixed
+
+- **The 64×64 live map put two quadrants on the wrong cells** (B1). S2C and
+  S3C were stitched row-major (S2 at row offset 1 / column 0, S3 at 1 / 1),
+  but the SPADs of a macropixel are numbered clockwise, `S0 S1 / S3 S2`, as
+  `dapkel` documents, tests and fixed in its own CHANGELOG. Every 64×64 map
+  showed S2's data where S3 belongs and the reverse. The layout now lives in
+  `functions/hitmap.py` (`SPAD_LAYOUT`, `stitch_quadrants`) with a test spelled
+  out independently of the code. 64×64 masks saved before this release were
+  saved in the old layout; they are moved to the SPADs they meant when they are
+  loaded (in odd rows, the two cells of each macropixel swap). Mask files now
+  record `"layout": "clockwise"`, which is how an old file is told from a new
+  one, so nothing is converted twice.
+- Closing the window during a run no longer terminates the worker threads
+  (B3). It asks first, stops the workers, gives an exe already running a few
+  seconds to finish its file, then kills it -- instead of leaving it running on
+  its own, holding the camera -- and records the run as *aborted* rather than
+  leaving it *running*. Help, Preferences and the mask window close with it.
+- Acquisitions no longer overwrite existing files without asking (B4). Single
+  Acquisition and Chain Acquisition check every file a run would write, and
+  between the jobs of a chain, and offer to renumber, overwrite or cancel.
+  *+ Add Job* numbers on from the job above instead of copying its Start#.
+- Aborting a chain while the FPGA was being reprogrammed between two jobs left
+  the tab locked with Abort lit and the shared FPGA state naming the previous
+  program (B5). The chain now ends cleanly and records what was loaded.
+- Only one tab drives the camera at a time (B6, B8). A tab claims the camera
+  before it starts any exe and releases it when done; the others grey out
+  Power Mgt and Run until then. Before, Live View could reprogram the FPGA in
+  the middle of a Single or Chain acquisition, whose remaining files were then
+  recorded under the wrong program. Live View now follows the shared FPGA state
+  instead of a private copy, so a program loaded on another tab is noticed.
+- Live View locks Mode, Program, Firmware, the folder and Settings while it
+  runs (B7): changing the firmware mid-run used to change the label while the
+  rate kept the old divisor. Chain Acquisition reads the folder, firmware, chip
+  settings, exe folder and bias once, at Run, and locks them (B9).
+- Run and Start come back after a run only if the FPGA still holds their
+  program, instead of unconditionally.
+- Ctrl+click on a map left from the other mode stored an out-of-range pixel,
+  and the next frame crashed the app (B10). It now masks nothing and says why.
+  A mask edit after a mode switch no longer flips the mask window back to the
+  old map's shape (B17).
+- An exception in a Qt slot no longer ends the app silently (B11): a message
+  box shows it, with the traceback under *Show Details*, and the app keeps
+  running. `Kelpie_v2.exe` failing to start (antivirus, access denied) is
+  reported instead of leaving Single Acquisition waiting for ever (B15).
+- One bad value in the stored theme settings no longer stops the app from
+  starting, at every start (B12). Each value is read and checked on its own;
+  colours must be `#rrggbb`, a colormap must exist in matplotlib, and an
+  unreadable font size falls back to its default rather than the smallest one.
+- `metadata.json` writes retry for 5 s while another program has the file
+  open, are flushed to disk before they replace the old file, and leave no
+  `.tmp` file behind (B13). A `metadata.json` that cannot be read (a foreign
+  one in UTF-16, a broken hand edit, `"schema_version": "1.0"`) is left alone
+  without failing the record, and `read_runs` now reads `metadata.json` and the
+  fallback file together (B23).
+- A custom firmware name that differs only in capitals from an existing one is
+  the same firmware, as it is to Windows, and is protected by the in-use check
+  (B14). Names ending in `.` and Windows device names (CON, NUL, COM1, …) are
+  refused. A failed add no longer leaves a half-written folder that blocks the
+  name, and a failed replace leaves the old firmware whole (B25).
+- A custom firmware deleted while selected is no longer recorded as
+  `short_exposure` (B24): Run is greyed out, and a record whose timing is
+  unknown says so (`firmware_version`, `frame_acq_time_s` and
+  `wallclock_time_s` are null) instead of guessing a 9 µs frame.
+- In 64×64 mode a quadrant that delivered no frames is drawn blank and left out
+  of the colour scale and the mean/median/max, which it used to pull down as
+  zeros; the status line names it (B19).
+- Output folders are made absolute before use, so the exe (which runs from its
+  own folder) and the app agree on where a relative folder is (B20). 64×64
+  Start checks the bitstream before it begins, and a refused start no longer
+  invalidates the other tabs' Run (B21). An unreadable folder in Data Quality
+  is reported instead of crashing the app (B22).
+- `app_git_commit` is null in the exe instead of whatever `git.exe` the search
+  path finds, is recorded only when this source tree is the repository git
+  finds, and carries `-dirty` when it has uncommitted changes (B26).
+- Closing the app restores matplotlib's settings, so figures drawn afterwards
+  in the same interactive session are no longer in the app's theme (B27).
+- Choosing the theme preset already in use no longer wipes custom colours from
+  the View menu; Preferences asks before doing it, and before *Reset to
+  defaults* (B29). A plot-font change no longer restyles the whole interface,
+  and the user guide keeps its place when the theme changes (B30).
+- The program tag, and so the reduction mode, is read the same way by Live
+  View, the run record and Data Quality (B31): a renamed `program_S0C_v2.txt`
+  is a count program everywhere. `functions/programs.py` holds the tags.
+- `probe_readout` no longer calls the never-written slots of a run shorter than
+  one readout block "duplicates" (D9): they are `unwritten_tail_frames`.
+
+### Changed
+
+- The live decode is 4.5× faster in count mode and 8× in timestamp mode, with
+  identical results (P1): it reduces in the file's own layout and reads each
+  chunk once. Stop now interrupts the decode between chunks instead of waiting
+  for a long file to be read to the end (P2).
+- High-DPI scaling is on, so the interface is the intended size at 150 % or
+  200 % Windows scaling (B16). Needs checking on such a screen.
+- `params/masks/D0_M0.json` ships with the app (wheel and exe) as a preset that
+  *Load mask…* offers next to the user's own masks (H5).
+- The four stand-alone scripts that predate the app (`kelpie_run.py`,
+  `liveimaging.py`, `exposure_sweep.py`, `single_acquisition_reference.py`)
+  moved from inside the package to `scripts/legacy/` (S3, H1). Two of them
+  started the camera on import, and all four shipped in the wheel.
+- The two acquisition tabs share their settings dialog, buttons, firmware
+  gating, run record and overwrite check through `gui/gui/acquisition_common.py`
+  instead of two copies of each (H2).
+- The release workflow runs the tests before it builds, builds from the exact
+  versions in `requirements-build.txt`, and publishes the exe's SHA-256 and the
+  list of libraries it contains beside it. Manual runs release only from main.
+  The tag is created on the commit that was built. Actions are pinned to
+  commits, and only the release step holds a token that can write (S1, S2).
+- The Live View label beside the Shutter box shows the live time the rate is
+  divided by -- the open shutter under `short_exposure` -- instead of the 9 µs
+  frame, which was 45× off at the default 0.2 µs (D2). The help says the same.
+
+### Documentation
+
+- README: how to run the app and build the exe (D4); the reference scripts
+  that do not exist removed (D6); the conda route uses pip for PyPI names (D7).
+- The in-app help: the rate divisor (D2), what changing the firmware does in
+  Live View (D5), the mask controls explained in place (D10), the 64×64 cell
+  layout, the 4.6 % Explorer difference, and the new behaviours above.
+- The 0.4.x-era entry below that called the short-exposure bitstream
+  "byte-identical" to the legacy one is corrected in place (D3). The Live View
+  shutter default is 0.2 µs; an earlier entry below says 0.1 µs.
+
+### Tests
+
+- 216 tests (from 108). New: the 64×64 geometry and the conversion of old
+  64×64 masks, decode values worked out by
+  hand from the MATLAB reference, the fast decode against the old one, the
+  replay scan, every data-quality verdict, the metadata replay path, file
+  locking and foreign files, the firmware store's names and failure paths, the
+  default code page, the tabs' state machines with fake workers (no exe is
+  started), the close path, and bad stored settings. Every mutation that
+  survived the audit's checks is now caught.
+- The tests no longer touch the registry (QSettings goes to a temporary INI
+  file) and remove their temporary folder when they end. CI lists skipped
+  tests (`-rs`), and a worker test that would hang now fails after 10 s.
+
 ## [0.6.0] - 2026-11-05
 
 ### Added
@@ -298,6 +441,24 @@ Wall clock, from file mtimes: the 100-file 2026-07-22 batch took 68.2 s, median
 duty cycle**.
 
 ### The existing data is all short_exposure
+
+> **Correction (2026-12-10).** The "byte-identical" statement below is false,
+> and was false in the commit that made it (44b0df7). The three tracked
+> bitstreams are three different files:
+>
+> | file | sha256 | bytes | build date in the `.bit` header |
+> |---|---|---|---|
+> | `params/camera/bitfile/` (legacy) | `8c8d6d59…` | 2 894 673 | 2026/07/27 |
+> | `params/camera/short_exposure/bitfile/` | `30523ed5…` | 2 798 117 | 2026/08/05 |
+> | `params/camera/long_exposure/bitfile/` | `ed35696c…` | 2 776 373 | 2026/04/09 |
+>
+> So the repository does not show which bitstream the existing data was taken
+> with, and choosing *short_exposure* today loads a different build from the
+> legacy one. The legacy folder also held the 2026/04/09 build (now the
+> long_exposure file) from 31de4b3 (2026-07-06) until a0df966 (2026-07-28). The
+> wall-clock argument below still holds for the 2026-07-22 batch; the
+> bitstream argument does not, and the original text is kept as it was
+> written.
 
 That wall clock excludes a millisecond-scale frame for the 2026-07-22 batch
 (10 000 frames at a 10 ms frame would be 100 s per file, not 0.65 s), which

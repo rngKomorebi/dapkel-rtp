@@ -1,8 +1,15 @@
 """Main application window: the tabs, a View menu for the theme, and Help."""
 
-from PyQt5.QtCore import QTimer
-from PyQt5.QtWidgets import QActionGroup, QApplication, QMainWindow, QTabWidget
+from PyQt5.QtCore import QTimer, pyqtSignal
+from PyQt5.QtWidgets import (
+    QActionGroup,
+    QApplication,
+    QMainWindow,
+    QMessageBox,
+    QTabWidget,
+)
 
+from .fpga_state import FPGA
 from .help import HelpWindow, show_about
 from .help_content import TAB_ANCHORS
 from .preferences import PreferencesDialog
@@ -13,8 +20,16 @@ from .tab_data_quality import DataQualityTab
 from .tab_live_view import LiveViewTab
 from .theme import PRESETS, preset_names, theme_manager
 
+# Closing during a run: how long the workers get to stop on their own (an exe
+# already running finishes its file), then how long after their exe is killed.
+_CLOSE_GRACE_MS = 3000
+_CLOSE_KILL_MS = 5000
+
 
 class MainWindow(QMainWindow):
+    # Emitted once the window has accepted a close and stopped its workers.
+    closed = pyqtSignal()
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("DAPKEL-RTP — Kelpie v2 SPAD Camera")
@@ -94,6 +109,11 @@ class MainWindow(QMainWindow):
         self._sync_theme_menu()
 
     def _preset_chosen(self, action):
+        # An exclusive action group still fires for the preset already ticked,
+        # and picking a preset drops the colours changed on top of it -- so
+        # re-picking the current one would wipe them for nothing.
+        if action.data() == self._manager.preset_key:
+            return
         self._manager.set_preset(action.data())
 
     def _sync_theme_menu(self):
@@ -149,14 +169,68 @@ class MainWindow(QMainWindow):
         if app and not self._manager.ui_font_size:
             apply_qss(app, fs)
 
-    def closeEvent(self, event):
-        # getattr, because not every tab owns both kinds of worker (the Data
-        # Quality tab touches no hardware, so it has no power-management one).
-        tabs = (self._acq_tab, self._chain_tab, self._live_tab, self._dq_tab)
-        for tab in tabs:
+    def _running_workers(self) -> list[tuple[str, object]]:
+        """(tab name, worker) for every worker thread still running."""
+        found = []
+        for index, tab in enumerate(
+            (self._acq_tab, self._chain_tab, self._live_tab, self._dq_tab)
+        ):
+            # getattr, because not every tab owns both kinds of worker (the
+            # Data Quality tab touches no hardware, so it has no Power Mgt one).
             for attr in ("_pwr_worker", "_worker"):
                 worker = getattr(tab, attr, None)
                 if worker is not None and worker.isRunning():
-                    worker.terminate()
-                    worker.wait(2000)  # ms — give it up to 2 s then move on
+                    found.append((self._tabs.tabText(index), worker))
+        return found
+
+    def closeEvent(self, event):
+        """Stop running work properly before the window goes.
+
+        Asks first while anything is running. Then each worker is asked to
+        stop; an exe already running is given a few seconds to finish its file,
+        and is killed if it has not -- never left running on its own, holding
+        the camera, as 'QThread.terminate' used to leave it. The run's record
+        is written as aborted. Nothing here terminates a thread.
+        """
+        running = self._running_workers()
+        if running:
+            names = sorted({name for name, _ in running})
+            answer = QMessageBox.question(
+                self,
+                "Close DAPKEL-RTP",
+                f"{' and '.join(names)} {'is' if len(names) == 1 else 'are'} "
+                "still running.\n\nStop and close? An acquisition in progress "
+                "keeps the files already written; the one being written when "
+                "it stops may be incomplete.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                event.ignore()
+                return
+            for _, worker in running:
+                worker.abort()
+            for _, worker in running:
+                if not worker.wait(_CLOSE_GRACE_MS):
+                    worker.kill()
+            for _, worker in running:
+                worker.wait(_CLOSE_KILL_MS)
+            # A Power Mgt cut short leaves the FPGA in an unknown state, and
+            # the claims of this window's tabs end with it.
+            if any(w is getattr(t, "_pwr_worker", None)
+                   for _, w in running
+                   for t in (self._acq_tab, self._chain_tab, self._live_tab)):
+                FPGA.clear()
+        FPGA.release_all()
+
+        # Windows of their own that belong to this one. Closed with it, so
+        # none is left on screen without an event loop once exec_() returns.
+        for window in (
+            self._help,
+            self._preferences,
+            self._live_tab.mask_window,
+        ):
+            if window is not None:
+                window.close()
         event.accept()
+        self.closed.emit()

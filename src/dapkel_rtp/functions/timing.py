@@ -71,7 +71,7 @@ __all__ = [
 def open_shutter_time(clks: int) -> float:
     """Return the shutter-open seconds a register value asks for.
 
-    Nominal, not measured: 'functions.tools.exposure_sweep' found that register
+    Nominal, not measured: scripts/legacy/exposure_sweep.py found that register
     0 still returns counts, so there is a photon-sensitive baseline the register
     does not control and the true window may be larger. Unresolved.
     """

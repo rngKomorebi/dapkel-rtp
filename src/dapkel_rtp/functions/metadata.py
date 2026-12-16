@@ -78,6 +78,8 @@ import json
 import os
 import statistics
 import subprocess
+import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -182,20 +184,28 @@ def probe_readout(filepath: str, nframes: int, verify: bool = True) -> dict:
     -------
     dict
         ``bytes_in_file``, ``frame_slots_in_file``, ``independent_frames``,
-        ``duplicate_tail_frames``, ``duplicate_tail_source_start``,
-        ``replay_block_frames``, ``verified`` (True/False, or None when not
-        checked or not checkable) and ``note``.
+        ``duplicate_tail_frames`` (slots past nframes that replay earlier
+        frames), ``unwritten_tail_frames`` (slots past nframes the run never
+        wrote, which happens only under one readout block),
+        ``duplicate_tail_source_start``, ``replay_block_frames``,
+        ``verified`` (True/False, or None when not checked or not checkable)
+        and ``note``.
     """
     n = int(nframes)
     size = os.path.getsize(filepath)
     slots = frames_in_file(filepath)
-    dup = max(0, slots - n)
-    source_start = n - REPLAY_BLOCK_FRAMES if dup and n >= REPLAY_BLOCK_FRAMES else None
+    surplus = max(0, slots - n)
+    # Under one block the surplus cannot be a replay (there is nothing a block
+    # back to replay): it was never written, and calling it a duplicate would
+    # contradict the note that says so.
+    unwritten = surplus if n < REPLAY_BLOCK_FRAMES else 0
+    dup = surplus - unwritten
+    source_start = n - REPLAY_BLOCK_FRAMES if dup else None
 
     verified = tail_is_replay(filepath, n) if verify else None
-    if dup == 0:
+    if surplus == 0:
         note = _NO_TAIL_NOTE
-    elif n < REPLAY_BLOCK_FRAMES:
+    elif unwritten:
         note = _DEAD_TAIL_NOTE.format(block=REPLAY_BLOCK_FRAMES)
     elif verified is False:
         note = _UNVERIFIED_NOTE.format(block=REPLAY_BLOCK_FRAMES)
@@ -214,6 +224,7 @@ def probe_readout(filepath: str, nframes: int, verify: bool = True) -> dict:
         "frame_slots_in_file": slots,
         "independent_frames": min(n, slots),
         "duplicate_tail_frames": dup,
+        "unwritten_tail_frames": unwritten,
         "duplicate_tail_source_start": source_start,
         "replay_block_frames": REPLAY_BLOCK_FRAMES,
         "bytes_per_frame": BYTES_PER_FRAME,
@@ -231,24 +242,46 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _git_commit_cached: str | None | bool = False  # False = not looked up yet
 
 
+def _git(*args: str) -> subprocess.CompletedProcess:
+    here = os.path.dirname(os.path.abspath(__file__))
+    return subprocess.run(
+        ["git", *args],
+        cwd=here,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        creationflags=_NO_WINDOW,
+    )
+
+
 def _git_commit() -> str | None:
-    """Short HEAD of the source tree, or None (frozen build, no git, no repo)."""
+    """Short HEAD of this source tree, with '-dirty' if it has local changes.
+
+    None for a frozen build (it carries no repository, and looking 'git' up
+    on the search path there would run whatever 'git.exe' sits beside the
+    exe), when git is missing, and when this file is not tracked by the
+    repository git finds -- a package installed into a venv that happens to
+    sit inside some other repository must not record that repository's HEAD.
+    """
     global _git_commit_cached
     if _git_commit_cached is not False:
         return _git_commit_cached  # type: ignore[return-value]
 
     _git_commit_cached = None
+    if getattr(sys, "frozen", False):
+        return None
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            creationflags=_NO_WINDOW,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            _git_commit_cached = result.stdout.strip()
+        tracked = _git("ls-files", "--error-unmatch", os.path.basename(__file__))
+        if tracked.returncode != 0:
+            return None
+        head = _git("rev-parse", "--short", "HEAD")
+        if head.returncode != 0 or not head.stdout.strip():
+            return None
+        commit = head.stdout.strip()
+        status = _git("status", "--porcelain", "--untracked-files=no")
+        if status.returncode == 0 and status.stdout.strip():
+            commit += "-dirty"
+        _git_commit_cached = commit
     except (OSError, subprocess.SubprocessError):
         pass  # provenance is nice to have, never a reason to fail a run
     return _git_commit_cached  # type: ignore[return-value]
@@ -377,11 +410,22 @@ def build_run_record(
     nframes = int(get("nframes") or 0)
     clks = int(get("open_shutter_clks") or 0)
     shutter_s = clks * CLK_PERIOD
-    firmware = get("firmware_version") or FIRMWARE_SHORT_EXPOSURE
-    try:
-        frame_s, frame_source = resolve_frame_acq_time(firmware, shutter_s)
-    except ValueError as exc:
-        frame_s, frame_source = FRAME_READOUT_S, f"unknown firmware: {exc}"
+    # No default: a firmware whose timing is not known (a custom one whose
+    # folder was deleted, say) is recorded as unknown. Assuming short_exposure
+    # would write a 9 us frame -- and a wrong camera time -- into the record of
+    # a long-exposure run.
+    firmware = get("firmware_version")
+    if firmware is None:
+        frame_s = None
+        frame_source = (
+            "unknown: the firmware's timing model was not known when this "
+            "record was written"
+        )
+    else:
+        try:
+            frame_s, frame_source = resolve_frame_acq_time(firmware, shutter_s)
+        except ValueError as exc:
+            frame_s, frame_source = None, f"unknown firmware: {exc}"
 
     total_frames = nframes * int(n_files_written)
     elapsed = [float(t) for t in (per_file_elapsed_s or [])]
@@ -430,13 +474,15 @@ def build_run_record(
         "open_shutter_time_s": shutter_s,
         "open_shutter_time_source": (
             f"nominal: {clks} clks x {CLK_PERIOD * 1e9:.0f} ns. Exposure "
-            "register 0 still returns counts (functions/tools/"
+            "register 0 still returns counts (scripts/legacy/"
             "exposure_sweep.py), so the true open window may exceed nominal by "
             "a baseline nobody has measured yet."
         ),
         "frame_acq_time_s": frame_s,
         "frame_acq_time_source": frame_source,
-        "wallclock_time_s": total_frames * frame_s,
+        "wallclock_time_s": (
+            total_frames * frame_s if frame_s is not None else None
+        ),
         "wallclock_time_note": (
             "total_frames * frame_acq_time_s -- camera time, derived, matching "
             "dapkel's key of the same name. The measured host duration is "
@@ -505,13 +551,18 @@ def file_names_for_run(record: dict) -> list[str]:
 
 
 def _load(path: str) -> dict | None:
-    """Parse a metadata file, or None when it is absent or not JSON we wrote."""
+    """Parse a metadata file, or None when it is absent or not JSON we wrote.
+
+    Anything that is not a readable UTF-8 JSON document of ours -- a foreign
+    file in UTF-16 or cp1252, a truncated one, a hand edit that broke it --
+    is None, never an exception: the caller then leaves that file alone.
+    """
     if not os.path.isfile(path):
         return None
     try:
         with open(path, encoding="utf-8") as fh:
             doc = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # JSONDecodeError and UnicodeDecodeError
         return None
     if not isinstance(doc, dict) or "schema_version" not in doc:
         return None
@@ -520,13 +571,42 @@ def _load(path: str) -> dict | None:
     return doc
 
 
+def _schema_version(doc: dict) -> int:
+    """The document's schema version as an int; ours when it is unreadable."""
+    try:
+        return int(float(doc.get("schema_version") or SCHEMA_VERSION))
+    except (TypeError, ValueError):
+        return SCHEMA_VERSION
+
+
 def read_runs(folder: str) -> list[dict]:
-    """Return the run records a folder holds, newest last. Empty when none."""
+    """Return the run records a folder holds, oldest first. Empty when none.
+
+    Both 'metadata.json' and the fallback file are read: records go to the
+    fallback whenever 'metadata.json' cannot be used, so a folder can hold
+    runs in each. A record present in both (same ``run_id``) is taken once,
+    from the file written later.
+    """
+    runs: dict[str, dict] = {}
+    unnamed: list[dict] = []
+    docs = []
     for name in (METADATA_FILENAME, FALLBACK_FILENAME):
-        doc = _load(os.path.join(folder, name))
+        path = os.path.join(folder, name)
+        doc = _load(path)
         if doc is not None:
-            return list(doc["runs"])
-    return []
+            docs.append((os.path.getmtime(path), doc))
+    for _mtime, doc in sorted(docs, key=lambda d: d[0]):
+        for record in doc["runs"]:
+            if not isinstance(record, dict):
+                continue
+            run_id = record.get("run_id")
+            if run_id is None:
+                unnamed.append(record)
+            else:
+                runs[run_id] = record
+    merged = unnamed + list(runs.values())
+    merged.sort(key=lambda r: str(r.get("started_utc") or ""))
+    return merged
 
 
 def run_for_file(filepath: str) -> dict | None:
@@ -570,38 +650,84 @@ def upsert_run(folder: str, record: dict) -> str:
     Raises
     ------
     OSError
-        Raised when the folder cannot be written to.
+        Raised when the folder cannot be written to, or the target stayed
+        locked by another program for longer than 'REPLACE_RETRY_S'.
     """
     os.makedirs(folder, exist_ok=True)
 
-    target = os.path.join(folder, METADATA_FILENAME)
-    doc = _load(target)
-    if doc is None and os.path.exists(target):
-        # Something else owns that name. Do not overwrite it.
-        target = os.path.join(folder, FALLBACK_FILENAME)
+    with _UPSERT_LOCK:
+        target = os.path.join(folder, METADATA_FILENAME)
         doc = _load(target)
+        if doc is None and os.path.exists(target):
+            # Something else owns that name, or it is ours but unreadable just
+            # now. Either way, do not overwrite it; 'read_runs' reads both.
+            target = os.path.join(folder, FALLBACK_FILENAME)
+            doc = _load(target)
+            if doc is None and os.path.exists(target):
+                raise OSError(
+                    f"neither {METADATA_FILENAME} nor {FALLBACK_FILENAME} in "
+                    f"{folder} can be read as a run record; neither is "
+                    "overwritten"
+                )
 
-    if doc is None:
-        doc = {"schema_version": SCHEMA_VERSION, "runs": []}
-    # Keep a newer schema_version as found rather than downgrading it; a future
-    # version of this module wrote it and knows more than this one does.
-    doc["schema_version"] = max(
-        SCHEMA_VERSION, int(doc.get("schema_version") or SCHEMA_VERSION)
-    )
+        if doc is None:
+            doc = {"schema_version": SCHEMA_VERSION, "runs": []}
+        # Keep a newer schema_version as found rather than downgrading it; a
+        # future version of this module wrote it and knows more than this one.
+        doc["schema_version"] = max(SCHEMA_VERSION, _schema_version(doc))
 
-    runs = doc["runs"]
-    for i, existing in enumerate(runs):
-        if isinstance(existing, dict) and existing.get("run_id") == record.get(
-            "run_id"
-        ):
-            runs[i] = record
-            break
-    else:
-        runs.append(record)
+        runs = doc["runs"]
+        for i, existing in enumerate(runs):
+            if isinstance(existing, dict) and existing.get(
+                "run_id"
+            ) == record.get("run_id"):
+                runs[i] = record
+                break
+        else:
+            runs.append(record)
 
-    tmp = f"{target}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp, target)
+        _write_atomically(target, doc)
     return target
+
+
+# Seconds to keep retrying the final rename while another program (an editor,
+# an indexer, antivirus, a sync client) holds the target open. Long enough to
+# ride out a scan, short enough not to hold up the end of a run.
+REPLACE_RETRY_S = 5.0
+
+# Two workers writing into one folder at once must not interleave their
+# read-modify-write, nor share a temporary file name.
+_UPSERT_LOCK = threading.Lock()
+
+
+def _write_atomically(target: str, doc: dict) -> None:
+    """Write *doc* as JSON to *target* through a flushed temporary file.
+
+    The temporary file is fsync'ed before it replaces the target, so a power
+    cut leaves either the old file or the new one, not an empty one. On
+    Windows the replace fails while any other program has the target open, so
+    it is retried for up to REPLACE_RETRY_S. The temporary file never outlives
+    a failure.
+    """
+    tmp = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        deadline = time.monotonic() + REPLACE_RETRY_S
+        while True:
+            try:
+                os.replace(tmp, target)
+                return
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
