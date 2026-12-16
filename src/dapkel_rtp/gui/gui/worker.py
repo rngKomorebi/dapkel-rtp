@@ -494,8 +494,8 @@ class LiveViewWorker(_ExeWorker):
     # dict payload: {"hitmap": (32,32)/(64,64) accumulated counts or
     # occupancy, "frames": frames that carried data and were accumulated,
     # "frames_read": frames read, "frames_requested": frames asked for,
-    # "mode": hitmap.MODE_*, "live_per_frame": live seconds per frame or
-    # None, "unit": rate unit, "live_source": where the live time came from}
+    # "mode": hitmap.MODE_*, "live_per_frame": seconds per frame (the frame
+    # length) or None, "unit": rate unit, "live_source": where it came from}
     frame = pyqtSignal(object)
     stage = pyqtSignal(str)  # progress text within one composite frame
     error = pyqtSignal(str)

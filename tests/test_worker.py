@@ -298,7 +298,8 @@ def test_live_view_emits_a_hitmap_and_stops_on_abort(exe_dir, tmp_path, fake_pop
     assert payload["hitmap"].shape == (32, 32)
     assert payload["frames"] == 5
     assert payload["frames_requested"] == 100
-    assert payload["live_per_frame"] == pytest.approx(200 * 5e-9)
+    # The rate divides by the 9 us frame, not the 1 us (200-tick) shutter.
+    assert payload["live_per_frame"] == pytest.approx(9e-6)
 
 
 def test_workers_report_done_before_finished(exe_dir, tmp_path, fake_popen):

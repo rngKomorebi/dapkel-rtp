@@ -10,9 +10,9 @@ Which quantity measures occupancy depends on the Kelpie program that wrote
 the data, so there are two modes, exactly as in
 ``dapkel.functions.hitmap_analysis``:
 
-    * ``MODE_COUNT`` (``ORC`` / ``S*C`` — the ``*C`` programs): the data holds
-      per-pixel photon counts. The hitmap sums those counts over every frame,
-      and the rate is counts per second.
+    * ``MODE_COUNT`` (``ORC`` / ``S*C`` and the pair programs ``ORS0S*`` /
+      ``coincS0S*``): the data holds per-pixel photon counts. The hitmap sums
+      those counts over every frame, and the rate is counts per second.
 
     * ``MODE_TIMESTAMP`` (``ORT`` / ``S*T`` / ``C*T`` — everything else): no
       photon count is recorded. Each macropixel reports the timestamp of the
@@ -45,55 +45,43 @@ refreshes.
 
 Photon rate
 -----------
-The raw map is counts (or occupancy); a *rate* is that divided by the *live*
-time — the seconds the pixel could actually see a photon — and both modes
-divide by the same thing, as in ``dapkel.functions.hitmap_analysis``:
+The raw map is counts (or occupancy); a *rate* is that divided by the time the
+frames took, and both modes divide by the same thing:
 
     ``rate = hitmap / (frames * live_per_frame)``
 
-``live_per_frame`` is what ``dapkel`` calls ``acq_window``, resolved by mode as
-'dapkel.core.timing.resolve_live_time' does:
+``live_per_frame`` is the frame length, 'functions.timing.
+resolve_frame_acq_time' — the same number the Acquisition and Chain tabs state:
 
-    * ``short_exposure`` (dapkel's ``short_window``): the **open shutter time**.
-      Only the shutter window inside each fixed 9 µs frame is photon-sensitive;
-      the rest is readout, and normalising by it would dilute the rate by the
-      dead time — a 200 ns shutter reads 45x low.
+    * ``short_exposure``: a fixed **9 µs**, whatever the shutter does inside
+      it (readout takes the remaining ``9 µs - shutter``).
 
-    * ``long_exposure`` (dapkel's ``full_window``): the whole
-      ``shutter + 9 µs`` frame, which is live throughout.
+    * ``long_exposure``: the whole ``shutter + 9 µs`` frame.
 
-``MODE_COUNT`` reads as cps and ``MODE_TIMESTAMP`` as Hz — the latter cannot
-exceed ``1 / live_per_frame``, since at most one firing per frame is recorded,
-e.g. 5 MHz at a 200 ns shutter.
+``MODE_COUNT`` reads as cps and ``MODE_TIMESTAMP`` as Hz. The readout reports
+one timestamp per macropixel per frame, so a timestamp-mode pixel cannot read
+above ``1 / live_per_frame`` — the camera's own 111 kHz under
+``short_exposure``, however the shutter is set.
 
-That ceiling is a ceiling on the *number shown*, and it is not the same thing as
-the camera's own limit. The readout reports one timestamp per macropixel per
-frame, and under ``short_exposure`` the frame is a fixed 9 µs whatever the
-shutter does inside it (readout takes the remaining ``9 µs - shutter``), so the
-camera cannot deliver more than ``1 / 9 µs`` = 111 kHz of detections per
-macropixel however the shutter is set. The rate above is per second of *live*
-time, so it may legitimately read above 111 kHz — at a 200 ns shutter the
-detections are duty-cycled down by 200 ns / 9 µs, and 115 kHz of live-time rate
-is 2.6 kHz of wall-clock detections. The two differ by exactly that duty cycle.
+An earlier version divided by the open shutter time under ``short_exposure``
+(a per-second-of-live-time rate, as ``dapkel``'s ``acq_window``). That read up
+to ``9 µs / shutter`` above the camera's wall-clock rate — e.g. 225 kHz shown
+for a pixel firing in 90% of frames at a 4 µs shutter, where the camera can
+deliver at most 111 kHz — and disagreed with the frame length the other tabs
+state. It was dropped for the frame length.
 
 Where saturation does bite is the occupancy itself, and 'peak_occupancy' is what
 reports it: the map is linear in the light only while the busiest pixel fires in
 a small fraction of frames. Lengthening the shutter inside the fixed frame
-drives that fraction towards 1 without raising the camera's ceiling, so a long
-shutter reads a *lower* rate on a bright pixel than a short one does — the
+drives that fraction towards 1 without raising the camera's ceiling — the
 counts are censored at one per frame, and no choice of divisor undoes it.
 
-An earlier version divided by ``frame_acq_time`` (a flat 9 µs under
-``short_exposure``) on the belief that this matched ``dapkel``. It does not:
-``dapkel`` divides by ``nframes * n_files * acq_window``, so the live view read
-``shutter / 9 µs`` of the number the same data gives offline.
-
-One difference from ``dapkel`` remains, and it is deliberate: ``frames`` here
-is the number of frames that *carried data*, not the number requested. See
-"Every frame is counted" above — a pass that begins with idle frames would
-otherwise dim the whole map. ``dapkel`` divides by the requested ``nframes``,
-so on a pass with idle frames its rate is the lower of the two by that
-fraction.
+This is not the number ``dapkel``'s offline rate map shows under
+``short_exposure``: ``dapkel`` divides by ``acq_window`` (the open shutter), so
+its rate is this one times ``9 µs / shutter``. ``frames`` also differs, on
+purpose: here it is the number of frames that *carried data*, not the number
+requested. See "Every frame is counted" above — a pass that begins with idle
+frames would otherwise dim the whole map.
 
 Nothing here reads ``frame_rate_cnt.txt``. That counter was the timestamp
 mode's normalisation and it is not a frame period; see 'functions.timing' for
@@ -120,7 +108,7 @@ functions:
     * stitch_quadrants - lay the four quadrant hitmaps of the 64x64 live view
     onto the full sensor, using the clockwise SPAD layout (SPAD_LAYOUT).
 
-    * live_time_per_frame - live (photon-sensitive) seconds per frame for the
+    * live_time_per_frame - seconds per frame (the frame length) for the
     rate, and its unit.
 
     * photon_rate - turn an accumulated hitmap into a rate map.
@@ -144,11 +132,7 @@ from dapkel_rtp.functions.programs import (
     find_tag,
     mode_for_tag,
 )
-from dapkel_rtp.functions.timing import (
-    FIRMWARE_SHORT_EXPOSURE,
-    FRAME_READOUT_S,
-    resolve_frame_acq_time,
-)
+from dapkel_rtp.functions.timing import resolve_frame_acq_time
 from dapkel_rtp.functions.unpack import BYTES_PER_FRAME
 
 # 32-bit words per frame — the granularity the idle pattern repeats at.
@@ -209,10 +193,11 @@ def mode_for_program(program: str) -> str:
     """Return the reduction mode a Kelpie program file calls for.
 
     The program tag names the readout: the ``*C`` programs (``ORC``,
-    ``S0C``..``S3C``) record photon counts, everything else (``ORT``,
-    ``S*T``, ``C*T``, the OR/coincidence programs) records first-photon
-    timestamps, where ``photon_counts`` holds coarse-timestamp bits rather
-    than counts and must not be summed (see the module docstring).
+    ``S0C``..``S3C``) and the pair programs (``ORS0S1``..``ORS0S3``,
+    ``coincS0S1``..``coincS0S3``) record photon counts; everything else
+    (``ORT``, ``S*T``, ``C*T``) records first-photon timestamps, where
+    ``photon_counts`` holds coarse-timestamp bits rather than counts and must
+    not be summed (see the module docstring and 'programs.COUNT_TAGS').
 
     Parameters
     ----------
@@ -222,7 +207,7 @@ def mode_for_program(program: str) -> str:
     Returns
     -------
     str
-        'MODE_COUNT' for a ``*C`` program, 'MODE_TIMESTAMP' otherwise.
+        'MODE_COUNT' for a counting program, 'MODE_TIMESTAMP' otherwise.
     """
     tag = find_tag(program)
     if tag is None:
@@ -600,16 +585,17 @@ def stitch_quadrants(
 def live_time_per_frame(
     mode: str, firmware_version: str, open_shutter_time_s: float
 ) -> tuple[float | None, str, str]:
-    """Return (live seconds per frame, rate unit, source) for a mode.
+    """Return (seconds per frame, rate unit, source) for a mode.
 
-    The *live* time is the part of a frame a pixel can see a photon in, which
-    is what ``dapkel`` divides by (``acq_window``, see
-    'dapkel.core.timing.resolve_live_time'): the open shutter under
-    ``short_exposure``, where the rest of the fixed 9 µs frame is readout, and
-    the whole ``shutter + 9 µs`` frame under ``long_exposure``.
+    The rate divides by the frame length, 'functions.timing.
+    resolve_frame_acq_time', the same number the Acquisition and Chain tabs
+    state: a fixed 9 µs under ``short_exposure`` (the shutter opens inside it),
+    ``shutter + 9 µs`` under ``long_exposure``. The rate is therefore per
+    second of wall-clock camera time, and a timestamp-mode pixel cannot read
+    above the camera's ``1 / 9 µs`` = 111 kHz under ``short_exposure``.
 
     Both modes divide by the same thing, so the two are comparable with each
-    other and with ``dapkel``. Only the unit differs: ``MODE_COUNT`` sums
+    other and with the other tabs. Only the unit differs: ``MODE_COUNT`` sums
     photons so its rate reads as cps, ``MODE_TIMESTAMP`` records at most one
     firing per frame so its rate is a firing rate in Hz, saturating at
     ``1 / live_per_frame``.
@@ -627,35 +613,17 @@ def live_time_per_frame(
     Returns
     -------
     tuple[float | None, str, str]
-        Live seconds per frame, the rate unit, and a short human-readable
-        source. The seconds are None when there is nothing trustworthy to
-        divide by — an unknown firmware version, or a zero shutter under
-        ``short_exposure`` — and the caller then shows the counted map instead
-        of a rate.
+        Seconds per frame, the rate unit, and a short human-readable source.
+        The seconds are None for an unknown firmware version, and the caller
+        then shows the counted map instead of a rate.
     """
     unit = "cps" if mode == MODE_COUNT else "Hz"
-    shutter = float(open_shutter_time_s)
-    if firmware_version == FIRMWARE_SHORT_EXPOSURE:
-        if shutter <= 0:
-            # Register 0 still returns counts (see 'functions.timing'), so the
-            # true window is not zero -- but it is unknown, and inventing a
-            # default would put a wrong number on the screen.
-            return (
-                None,
-                unit,
-                "short_exposure: shutter is 0, live time unknown",
-            )
-        return (
-            shutter,
-            unit,
-            f"short_exposure: {shutter * 1e9:.0f} ns shutter open in a fixed "
-            f"{FRAME_READOUT_S * 1e6:.0f} µs frame",
-        )
     try:
-        frame_s, source = resolve_frame_acq_time(firmware_version, shutter)
+        frame_s, source = resolve_frame_acq_time(
+            firmware_version, float(open_shutter_time_s)
+        )
     except ValueError as exc:
         return None, "", str(exc)
-    # long_exposure: the whole frame is live, so its length is the live time.
     return frame_s, unit, source
 
 
@@ -681,7 +649,7 @@ def photon_rate(
     Returns
     -------
     np.ndarray | None
-        The rate map, or None when the live time is unknown or no frame
+        The rate map, or None when the frame length is unknown or no frame
         carried data, in which case the caller should show the raw map.
     """
     if not live_per_frame:

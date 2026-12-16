@@ -4,10 +4,11 @@ A program file is ``program_<TAG>.txt``, and the acquisition tabs name their
 output ``<prefix>_<TAG><index>.bin``, so the tag is how both a program and a
 data file say which readout they belong to. Two things are read off it:
 
-    * the *mode*: the ``*C`` programs (``ORC``, ``S0C``..``S3C``) record
-      photon counts; every other program records first-photon timestamps,
-      whose "count" bits are really coarse-timestamp bits and must never be
-      summed (see 'functions.hitmap');
+    * the *mode*: the ``*C`` programs (``ORC``, ``S0C``..``S3C``) and the
+      pair programs (``ORS0S1``..``ORS0S3``, ``coincS0S1``..``coincS0S3``)
+      record photon counts; every other program (``ORT``, ``S*T``, ``C*T``)
+      records first-photon timestamps, whose "count" bits are really
+      coarse-timestamp bits and must never be summed (see 'functions.hitmap');
 
     * whether the tag is one of the programs this app ships, so a file name
       can be matched to its program without guessing.
@@ -58,7 +59,31 @@ KNOWN_TAGS = (
 
 # The tags whose data are photon counts. Every other known tag is a timestamp
 # program.
-COUNT_TAGS = frozenset({"ORC", "S0C", "S1C", "S2C", "S3C"})
+#
+# This is not a naming convention: the program file itself sets the mode. Each
+# of its 1024 little-endian 32-bit words configures one macropixel with 17
+# bits, a 16-entry lookup table over the four SPADs plus one mode bit, 1 for
+# timestamps and 0 for counts. Words come in blocks of 32 that alternate where
+# the mode bit sits: bit 0 in the first block, bit 16 in the next, and so on.
+# The pair programs carry mode 0 in every word, so they count -- the OR of two
+# SPADs and their coincidence (AND) -- although their tags do not end in C.
+# tests/test_programs.py reads the bit out of every shipped program and checks
+# it against this set.
+COUNT_TAGS = frozenset(
+    {
+        "ORC",
+        "S0C",
+        "S1C",
+        "S2C",
+        "S3C",
+        "ORS0S1",
+        "ORS0S2",
+        "ORS0S3",
+        "coincS0S1",
+        "coincS0S2",
+        "coincS0S3",
+    }
+)
 
 # A tag must stand on its own: preceded by the start of the name or a
 # non-letter (the '_' of 'program_' and of '<prefix>_'), and followed by the

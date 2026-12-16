@@ -17,20 +17,18 @@ Everything shown is counted out of the raw data, never modelled:
 * the colour scale spans the full measured range — hot pixels are shown as
   measured, nothing is clipped or smoothed;
 * the colourbar is a photon rate, and both modes divide by the same thing —
-  the *live* time of each frame, the part a pixel can see a photon in: the
-  open shutter under short_exposure (the rest of the fixed 9 µs frame is
-  readout), the whole shutter + 9 µs frame under long_exposure. The label
-  beside the Shutter box states it. Count mode reads as cps, timestamp mode as
-  Hz, bounded by one firing per frame. Nothing is read out of
+  the frame length, as the Acquisition and Chain tabs state it: a fixed 9 µs
+  under short_exposure (the shutter opens inside it), shutter + 9 µs under
+  long_exposure. The label beside the Shutter box states it. Count mode reads
+  as cps, timestamp mode as Hz, bounded by one firing per frame (111 kHz under
+  short_exposure). Nothing is read out of
   frame_rate_cnt.txt: that counter is not a frame period, see
   dapkel_rtp.functions.timing.
 * timestamp mode also states the peak occupancy — the fraction of frames the
   single busiest pixel fired in, with that pixel's Row/Column, not an array
   average. It is the measured count over the measured frames, shown bare with
   no word judging it, because the Hz alone cannot tell a bright pixel from one
-  that has run out of frames to fire in: high occupancy makes a long shutter
-  read a *lower* rate on a bright pixel than a short shutter does. The
-  coordinates say which case it is — in the beam spot, or a hot pixel alone in
+  that has run out of frames to fire in. The coordinates say which case it is — in the beam spot, or a hot pixel alone in
   the dark field. See 'peak_occupancy' in dapkel_rtp.functions.hitmap.
 
 No repaint rate is shown. The preview refreshes a few times a second, each pass
@@ -234,9 +232,8 @@ class LiveViewTab(QWidget):
         self.program_combo.setMinimumWidth(130)
         params.addWidget(self.program_combo)
 
-        # The preview's rate divides by the live time per frame, and that
-        # depends on the firmware -- the shutter inside a fixed 9 µs frame, or
-        # the whole shutter + 9 µs frame. Without knowing which, the colourbar
+        # The preview's rate divides by the frame length, and that depends on
+        # the firmware -- a fixed 9 µs frame, or shutter + 9 µs. Without knowing which, the colourbar
         # would be a number with no defensible unit, which is what reading it
         # out of frame_rate_cnt.txt used to be.
         params.addWidget(QLabel("Firmware:"))
@@ -270,12 +267,13 @@ class LiveViewTab(QWidget):
         self.frame_label = QLabel()
         self.frame_label.setObjectName("monoLabel")
         self.frame_label.setToolTip(
-            "What the previewed rate divides by: the live (photon-sensitive)\n"
-            "time of each frame, times the frames counted.\n"
-            "short_exposure: the open shutter time. The frame is a fixed\n"
-            "9 µs, and the rest of it is readout, which sees no photons.\n"
+            "What the previewed rate divides by: the frame length,\n"
+            "times the frames counted.\n"
+            "short_exposure: a fixed 9 µs frame; the shutter opens inside it\n"
+            "and readout takes the rest. A pixel can fire at most once per\n"
+            "frame, so timestamp mode cannot read above 111 kHz.\n"
             "long_exposure: the whole frame, shutter + 9 µs.\n"
-            "This is what dapkel divides by offline, so the two agree."
+            "The same frame length the Acquisition and Chain tabs state."
         )
         params.addWidget(self.frame_label)
 
@@ -523,23 +521,16 @@ class LiveViewTab(QWidget):
         self._on_program_change(self.program_combo.currentIndex())
 
     def _refresh_frame_label(self):
-        """Show what the previewed rate divides by: the live time per frame.
-
-        Under short_exposure that is the open shutter, not the 9 µs frame --
-        the rest of the frame is readout. A label naming the frame length here
-        read 45x off at a 0.2 µs shutter for anyone converting the colourbar
-        back to counts.
-        """
+        """Show what the previewed rate divides by: the frame length."""
         shutter_us = self.exp_spin.value()
         if self._timing() == FIRMWARE_LONG_EXPOSURE:
             frame_us = shutter_us + FRAME_READOUT_US
-            self.frame_label.setText(f"live = frame = {frame_us:.3f} µs")
-        elif shutter_us > 0:
-            self.frame_label.setText(
-                f"live {shutter_us:.3f} µs of {FRAME_READOUT_US:.0f} µs frame"
-            )
+            self.frame_label.setText(f"rate per {frame_us:.3f} µs frame")
         else:
-            self.frame_label.setText("live time unknown (shutter 0)")
+            self.frame_label.setText(
+                f"rate per {FRAME_READOUT_US:.0f} µs frame "
+                f"(shutter {shutter_us:.3f} µs inside)"
+            )
 
     def _on_program_change(self, _idx: int):
         """Auto-run Power Mgt whenever the selected program actually
@@ -889,9 +880,8 @@ class LiveViewTab(QWidget):
 
         ``payload`` carries the reduced map plus what is needed to normalise
         it: the reduction mode, the number of frames that carried data, and
-        the live seconds per frame. The map is shown as a photon rate
-        whenever that live time is known — the same quantity the offline
-        'hitmap_analysis' rate map plots.
+        the seconds per frame. The map is shown as a photon rate whenever
+        that frame length is known.
         """
         hitmap = payload["hitmap"]
         frames = payload["frames"]  # a number, or per-pixel in 64x64 mode
@@ -899,9 +889,9 @@ class LiveViewTab(QWidget):
         mode = payload["mode"]
         rows, cols = hitmap.shape
 
-        # Rate when the live time is known, the counted map otherwise (a zero
-        # exposure, or no measured frame period) — a rate is never formed from
-        # an assumed time. In timestamp mode the map is an occupancy, in Hz.
+        # Rate when the frame length is known, the counted map otherwise (an
+        # unknown firmware) — a rate is never formed from an assumed time. In
+        # timestamp mode the map is an occupancy, in Hz.
         raw_label = "photon counts" if mode == MODE_COUNT else "frames fired"
         rate = photon_rate(hitmap, frames, payload["live_per_frame"])
         if rate is None:
@@ -1265,8 +1255,8 @@ class LiveViewTab(QWidget):
         so the whole map is a grid of this step and no pixel can land between
         two of its rungs. That is the entire reason the median and the
         colourbar top move when the frame count changes while the light does
-        not: at 200 ns shutter one count is 100 kHz over 50 frames but 610 Hz
-        over 8192, against a typical pixel of a few kHz — so a short pass
+        not: at a 9 µs frame one count is 2.2 kHz over 50 frames but 14 Hz
+        over 8192, against a typical pixel of tens of Hz — so a short pass
         rounds most pixels to 0 or to one whole rung. The mean over the array
         averages the rounding away and holds steady; these two cannot.
 

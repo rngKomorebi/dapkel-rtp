@@ -34,7 +34,9 @@ from dapkel_rtp.functions.unpack import unpack
         ("program_S2C.txt", MODE_COUNT),
         (r"C:\programs\program_ORT.txt", MODE_TIMESTAMP),
         ("program_C3T.txt", MODE_TIMESTAMP),
-        ("program_coincS0S1.txt", MODE_TIMESTAMP),
+        # The pair programs count, although their tags do not end in C.
+        ("program_coincS0S1.txt", MODE_COUNT),
+        ("program_ORS0S2.txt", MODE_COUNT),
         # A renamed copy of a shipped program keeps that program's mode: it
         # used to be read off the last letter and became a timestamp program.
         ("program_S0C_v2.txt", MODE_COUNT),
@@ -179,16 +181,23 @@ def test_tail_is_replay_none_when_uncheckable(make_bin, random_fields):
 
 
 def test_live_time_per_frame():
+    # short_exposure: the fixed 9 us frame, whatever the shutter inside it.
     live, unit, _ = live_time_per_frame(MODE_COUNT, FIRMWARE_SHORT_EXPOSURE, 1e-6)
-    assert (live, unit) == (1e-6, "cps")
+    assert (live, unit) == (9e-6, "cps")
+    assert live_time_per_frame(MODE_COUNT, FIRMWARE_SHORT_EXPOSURE, 0)[0] == 9e-6
 
     live, unit, _ = live_time_per_frame(MODE_TIMESTAMP, FIRMWARE_LONG_EXPOSURE, 1e-6)
     assert live == pytest.approx(10e-6)
     assert unit == "Hz"
 
-    # Zero shutter under short_exposure: unknown, not invented.
-    assert live_time_per_frame(MODE_COUNT, FIRMWARE_SHORT_EXPOSURE, 0)[0] is None
     assert live_time_per_frame(MODE_COUNT, "unknown", 1e-6)[0] is None
+
+
+def test_timestamp_rate_capped_at_camera_frame_rate():
+    # Every frame fired: the rate is 1 / 9 us = 111 kHz, not 1 / shutter.
+    live, _, _ = live_time_per_frame(MODE_TIMESTAMP, FIRMWARE_SHORT_EXPOSURE, 4e-6)
+    rate = photon_rate(np.full((32, 32), 1000.0), 1000, live)
+    assert rate.max() == pytest.approx(1 / 9e-6)
 
 
 def test_photon_rate():

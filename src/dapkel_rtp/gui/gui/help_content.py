@@ -71,9 +71,17 @@ SPAD position of every 2&times;2 macropixel (S0&ndash;S3). Live View's
 64&times;64 mode interleaves the four into the full array.</td></tr>
 <tr><td><code>S0T</code>&ndash;<code>S3T</code>, <code>C2T</code>&ndash;<code>C4T</code></td>
 <td>Timestamps (TDC codes).</td></tr>
-<tr><td><code>ORC</code>, <code>ORT</code>, <code>ORS0S1</code>&hellip;</td><td>First
-photon / OR of the macropixel.</td></tr>
-<tr><td><code>coincS0S1</code>&hellip;</td><td>Coincidences.</td></tr>
+<tr><td><code>ORC</code></td><td>Photon counts of the OR of all four SPADs of
+the macropixel: pulses that overlap in time count once.</td></tr>
+<tr><td><code>ORT</code></td><td>Timestamp (TDC code) of the first photon on
+any of the four SPADs of the macropixel.</td></tr>
+<tr><td><code>ORS0S1</code>&ndash;<code>ORS0S3</code></td><td>Photon counts of
+the OR of one pair of SPADs in every macropixel: pulses that overlap in time
+count once.</td></tr>
+<tr><td><code>coincS0S1</code>&ndash;<code>coincS0S3</code></td><td>Photon
+counts of the coincidence (AND) of the same pair of SPADs: one count each time
+both pulses overlap in time. Divided by the matching OR count, it gives the
+crosstalk between the pair.</td></tr>
 </table>
 <p>The Chain tab's program boxes group the programs under these headings.</p>
 
@@ -435,9 +443,9 @@ FPGA.</td></tr>
 <code>short_exposure</code>: every frame is a fixed 9&nbsp;&micro;s.
 <code>long_exposure</code>: every frame is the shutter time plus
 9&nbsp;&micro;s of readout. The firmware decides what the rate is divided
-by: the open shutter time under <code>short_exposure</code>, the whole
-frame under <code>long_exposure</code> (the <i>live time</i> label beside the
-Shutter box shows it). In 32&times;32 mode, changing the firmware runs Power
+by, the frame length: 9&nbsp;&micro;s under <code>short_exposure</code>,
+shutter + 9&nbsp;&micro;s under <code>long_exposure</code> (the
+<i>rate per &hellip; frame</i> label beside the Shutter box shows it). In 32&times;32 mode, changing the firmware runs Power
 Mgt by itself, as changing the program does. If the shutter is above the new
 firmware's limit, it is lowered to fit and the status line says so. A custom
 firmware follows the timing it was added with. <b>Add custom firmware&hellip;</b> at the bottom of the list adds another bitstream (a <code>.bit</code> file, for example an external-APD build): you give it a name and say whether it follows short_exposure or long_exposure timing, which decides what the Shutter box means. The app keeps its own copy in your user folder, <code>%LOCALAPPDATA%&#92;DAPKEL&#92;dapkel-rtp&#92;firmware</code>, so the firmware stays in this list after a restart and with a newer exe, even if the original file is moved or deleted, and nothing is added next to the exe. The shipped bitstreams are not changed. <b>Remove custom firmware&hellip;</b> deletes that copy; a firmware that is selected in any Firmware box cannot be removed. <b>Open firmware folder&hellip;</b> shows the folder in Explorer.</td></tr>
@@ -451,14 +459,12 @@ slower refresh. The rate does not change.</td></tr>
 9&nbsp;&micro;s frame, from 0 to 9&nbsp;&micro;s. Under
 <code>long_exposure</code> it reads <i>Shutter X</i>: it is the open time X,
 up to 1&nbsp;s, and the frame lasts X + 9&nbsp;&micro;s.</td></tr>
-<tr><td><i>live time</i> label</td><td>What the rate on the map is divided
-by, per frame: the time a pixel could see a photon. Under
-<code>short_exposure</code> that is the open shutter time, for example
-<i>live 0.200 &micro;s of 9 &micro;s frame</i>; the rest of the 9&nbsp;&micro;s
-frame is readout, which sees no photons. Under <code>long_exposure</code> the
-whole frame is live, shutter + 9&nbsp;&micro;s. With the shutter at 0 under
-short_exposure the live time is not known, and the map shows counts instead of
-a rate.</td></tr>
+<tr><td><i>rate per &hellip; frame</i> label</td><td>What the rate on the map
+is divided by, per frame: the frame length, the same one the Acquisition and
+Chain Acquisition tabs state. Under <code>short_exposure</code> that is a fixed
+9&nbsp;&micro;s, for example <i>rate per 9 &micro;s frame (shutter 0.200
+&micro;s inside)</i>; the shutter opens inside the frame and readout takes the
+rest. Under <code>long_exposure</code> it is shutter + 9&nbsp;&micro;s.</td></tr>
 <tr><td>&#9881; Settings</td><td>Opens this tab's chip configuration: tick
 boxes for chip_debug, chip_timing (ticked by default), clk_shift,
 chip_artif_rdout, single_shot_noise, memory_select0, memory_select1,
@@ -507,12 +513,15 @@ with what the camera is doing.</p>
 <h3>Reading the map</h3>
 <ul>
 <li>The colour bar is a <b>photon rate</b>: counts divided by the number of
-frames and by the live time of each frame, as the <i>live time</i> label shows
-it (the open shutter under <code>short_exposure</code>, the whole frame under
-<code>long_exposure</code>). This is what the offline analysis divides by, so
-the two agree. Count programs (<code>*C</code>) read in cps. Timestamp
-programs read in Hz: there the map counts frames with a valid timestamp, so
-the rate tops out at one firing per frame.</li>
+frames and by the length of each frame, as the <i>rate per &hellip; frame</i>
+label shows it (a fixed 9&nbsp;&micro;s under <code>short_exposure</code>,
+shutter + 9&nbsp;&micro;s under <code>long_exposure</code>). Count programs
+(<code>*C</code>) read in cps. Timestamp programs read in Hz: there the map
+counts frames with a valid timestamp, so the rate tops out at one firing per
+frame, 111&nbsp;kHz under <code>short_exposure</code> whatever the shutter.
+The offline dapkel rate map divides by the open shutter time instead, so under
+<code>short_exposure</code> it reads 9&nbsp;&micro;s / shutter times
+higher than this map.</li>
 <li>The colour scale spans the full measured range. Hot pixels are shown as
 measured; nothing is clipped or smoothed.</li>
 <li>The title gives the <b>mean</b>, <b>median</b> and <b>max</b>. The mean is
